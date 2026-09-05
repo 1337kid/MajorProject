@@ -1,0 +1,27 @@
+services:
+  db:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+
+    container_name: distributed-kv
+
+    volumes:
+      - .:/app
+      - go-cache:/go
+      - db-data:/data
+
+    working_dir: /app
+
+
+    environment:
+      - CGO_ENABLED=1
+
+    ports:
+      - "8000:8000"
+
+    restart: unless-stopped
+
+volumes:
+  go-cache:
+  db-data:
