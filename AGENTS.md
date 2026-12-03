@@ -27,6 +27,7 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `go.mod`                                             | `replace go.etcd.io/raft/v3 => ./raft`. Application code imports `go.etcd.io/raft/v3`; edits belong in `./raft`.                            |
 | `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both. |
+| `internal/node/`                                     | Single-node Ready/Advance driver and in-memory consensus-log test support. WAL, transport, and RocksDB implementations are supplied through interfaces. |
 | `cmd/server`, `cmd/client`                           | Stubs. The database, WAL, router, and RocksDB integration are not built yet.                                                                |
 | `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Dev container stays up for `go test` / `go run`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8. |
 | `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                 |
@@ -35,13 +36,25 @@ Storage engine: [grocksdb](https://github.com/linxGnu/grocksdb) (`github.com/lin
 
 `CGO_ENABLED=1` is required wherever grocksdb is linked.
 
-## etcd Raft is not ALO-Consensus yet
+## ALO-Consensus implementation status
 
 The library in `raft/` is upstream etcd Raft. Preserve its safety properties and its deterministic state-machine style (same state and input produce the same messages and state). Network and disk stay outside the library, as today.
 
 **Do not model an LOR as an etcd learner.** Learners (`ConfState.Learners`, `Progress.IsLearner`) do not vote and do not count toward quorum. An LOR must vote, persist the replicated log, and count toward `floor(N/2)+1`. Mapping LOR onto learner breaks the design.
 
-Expected library changes (design them explicitly; several are still unspecified in the SRS/SDD):
+The current fork has the following local implementation:
+
+- `raft.Config.ReplicaRole` identifies the process as `ReplicaRoleSER` or `ReplicaRoleLOR`. The zero value is SER.
+- The role is local configuration, not learner membership or quorum configuration. LORs remain normal voters.
+- A LOR leader rejects normal `MsgProp` entries with `ErrLORCannotPropose`. Configuration-change proposals remain allowed.
+- `internal/node.Driver` rejects normal writes locally for a LOR with `ErrLORCannotAcceptWrites`, so no write is proposed to Raft.
+- The Ready/Advance driver persists HardState and log entries, calls `Sync` only when `Ready.MustSync` is true, sends persisted messages, applies committed normal entries on SERs only, and calls `Advance` only after the current Ready succeeds.
+- The driver tracks `RaftProcessedIndex` separately from `StateAppliedIndex`. A LOR advances the former for committed entries it skipped and does not advance the latter.
+- Snapshot handling is intentionally not implemented: a non-empty `Ready.Snapshot` returns `ErrSnapshotUnsupported`, leaves the Ready unadvanced, and does not install snapshot state or truncate the WAL.
+- AsyncStorageWrites must remain disabled: the driver does not read or advance past a Ready until persistence and required state-machine work for that Ready complete.
+- `internal/node.memLog` is test support only. It replaces conflicting uncommitted suffixes, but it is not a durable consensus WAL.
+
+The remaining library and integration gaps include:
 
 - A replica role (SER vs LOR) distinct from voter vs learner, carried in configuration and visible to the node.
 - Both roles remain voters for election and commit quorums.
@@ -112,8 +125,8 @@ For each substantial component, before writing a large change:
 Suggested build order, unless the user directs otherwise:
 
 1. Durable consensus WAL usable as etcd raft `Storage` (both roles).
-2. SER/LOR role in the raft fork, with tests that LORs vote and that an LOR is not the write-serving leader.
-3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not.
+2. SER/LOR role in the raft fork, with tests that LORs vote and that an LOR is not the write-serving leader. The local role is implemented and tested; membership replication and transfer remain.
+3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. A Ready/Advance driver is implemented and tested in `internal/node`; RocksDB and a durable WAL transport implementation remain.
 4. Linearizable GET on the SER leader.
 5. Restart and follower catch-up, then snapshots.
 6. Multi-shard routing and Shard Map.
@@ -138,6 +151,11 @@ cd raft && go test ./...
 ```
 
 Run application tests from the module root. CGO and RocksDB headers must be present for packages that import grocksdb.
+
+The latest role and node-driver coverage includes:
+
+- `raft/replica_role_test.go`: LOR voters, LOR and SER leader proposal behavior, and configuration-change proposals.
+- `internal/node/driver_test.go`: local LOR write rejection, persist-before-send ordering, conflicting suffix replacement, Ready serialization, SER-only application, snapshot rejection, and a live single-node proposal.
 
 ## Working style
 
