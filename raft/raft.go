@@ -288,7 +288,28 @@ type Config struct {
 
 	// raft state tracer
 	TraceLogger TraceLogger
+
+	// ReplicaRole is the local ALO-Consensus role of this process.
+	// It is not replicated, does not affect voter or learner membership,
+	// and is not part of the status API. The zero value is a SER.
+	ReplicaRole ReplicaRole
 }
+
+// ReplicaRole is the local replica kind. It is not an etcd learner:
+// a LOR remains a voter and still counts toward quorum.
+type ReplicaRole uint8
+
+const (
+	// ReplicaRoleSER applies committed normal entries to the state machine.
+	ReplicaRoleSER ReplicaRole = iota
+	// ReplicaRoleLOR persists and votes, but must not accept normal client writes
+	// while it is leader and must not apply those entries.
+	ReplicaRoleLOR
+)
+
+// ErrLORCannotPropose is returned when a LOR leader is asked to append a
+// normal client proposal.
+var ErrLORCannotPropose = errors.New("lor cannot accept normal proposals")
 
 func (c *Config) validate() error {
 	if c.ID == None {
@@ -360,6 +381,9 @@ type raft struct {
 
 	// isLearner is true if the local raft node is a learner.
 	isLearner bool
+
+	// replicaRole is the local ALO-Consensus role. It does not change quorum.
+	replicaRole ReplicaRole
 
 	// msgs contains the list of messages that should be sent out immediately to
 	// other nodes.
@@ -464,6 +488,7 @@ func newRaft(c *Config) *raft {
 		disableConfChangeValidation: c.DisableConfChangeValidation,
 		stepDownOnRemoval:           c.StepDownOnRemoval,
 		traceLogger:                 c.TraceLogger,
+		replicaRole:                 c.ReplicaRole,
 	}
 
 	traceInitState(r)
@@ -1272,6 +1297,19 @@ func (r *raft) Step(m *pb.Message) error {
 
 type stepFunc func(r *raft, m *pb.Message) error
 
+// proposalHasNormalEntry reports whether a MsgProp carries anything other than
+// a configuration change. Configuration changes stay allowed on a LOR.
+func proposalHasNormalEntry(m *pb.Message) bool {
+	for _, e := range m.GetEntries() {
+		switch e.GetType() {
+		case pb.EntryConfChange, pb.EntryConfChangeV2:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func stepLeader(r *raft, m *pb.Message) error {
 	// These message types do not require any progress for m.From.
 	switch m.GetType() {
@@ -1304,6 +1342,10 @@ func stepLeader(r *raft, m *pb.Message) error {
 		if r.leadTransferee != None {
 			r.logger.Debugf("%x [term %d] transfer leadership to %x is in progress; dropping proposal", r.id, r.Term, r.leadTransferee)
 			return ErrProposalDropped
+		}
+		if r.replicaRole == ReplicaRoleLOR && proposalHasNormalEntry(m) {
+			r.logger.Infof("%x is a log-oriented replica and cannot accept a normal proposal", r.id)
+			return ErrLORCannotPropose
 		}
 
 		for i := range m.GetEntries() {
