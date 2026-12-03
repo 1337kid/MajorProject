@@ -30,12 +30,19 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | `internal/node/`                                     | Single-node Ready/Advance driver and in-memory consensus-log test support. WAL, transport, and RocksDB implementations are supplied through interfaces. |
 | `internal/cluster_demo/`                             | Five-node in-memory ALO lifecycle example (three SERs and two LORs); not production storage or transport.                                               |
 | `cmd/server`, `cmd/client`                           | Stubs. The database, WAL, router, and RocksDB integration are not built yet.                                                                            |
-| `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Dev container stays up for `go test` / `go run`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8.                                              |
+| `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Run Go commands via `docker compose exec dev`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8.                                                |
 | `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                             |
 
 Storage engine: [grocksdb](https://github.com/linxGnu/grocksdb) (`github.com/linxGnu/grocksdb`). Do not implement an LSM, SSTables, or compaction. RocksDB runs on SERs only.
 
 `CGO_ENABLED=1` is required wherever grocksdb is linked.
+
+Run all Go tooling inside the development container with `docker compose exec dev`; do not run `go` or `gofmt` directly on the host. For example:
+
+```bash
+docker compose exec dev go test ./...
+docker compose exec dev gofmt -w internal/node/driver.go
+```
 
 ## ALO-Consensus implementation status
 
@@ -150,10 +157,16 @@ Linux is the primary environment. The Docker image is the reliable way to build 
 Run the raft package tests after any change under `raft/`:
 
 ```bash
-cd raft && go test ./...
+docker compose exec dev sh -c 'cd raft && go test ./...'
 ```
 
-Run application tests from the module root. CGO and RocksDB headers must be present for packages that import grocksdb.
+Run application tests from the module root:
+
+```bash
+docker compose exec dev go test ./...
+```
+
+CGO and RocksDB headers must be present for packages that import grocksdb.
 
 The latest role and node-driver coverage includes:
 
