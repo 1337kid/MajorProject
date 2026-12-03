@@ -1,0 +1,7 @@
+.git
+.github
+**/.DS_Store
+**/testdata
+**/*_test.go
+raft/tla
+raft/tools

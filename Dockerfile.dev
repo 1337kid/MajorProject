@@ -1,18 +1,25 @@
 FROM golang:1.26-trixie
 
-WORKDIR /app
-
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
     librocksdb-dev \
     libsnappy-dev \
     libzstd-dev \
     liblz4-dev \
     libbz2-dev \
     zlib1g-dev \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY go.mod go.sum ./
+WORKDIR /app
 
-RUN go mod download
+ENV CGO_ENABLED=1 \
+    GOCACHE=/go-cache \
+    GOMODCACHE=/go/pkg/mod \
+    CGO_CFLAGS=-I/usr/include
 
-CMD ["go", "run", "./cmd/server"]
+COPY scripts/dev-entrypoint.sh /usr/local/bin/dev-entrypoint.sh
+RUN chmod +x /usr/local/bin/dev-entrypoint.sh
+
+ENTRYPOINT ["/usr/local/bin/dev-entrypoint.sh"]
+CMD ["sleep", "infinity"]

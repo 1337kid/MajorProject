@@ -28,7 +28,7 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | `go.mod`                                             | `replace go.etcd.io/raft/v3 => ./raft`. Application code imports `go.etcd.io/raft/v3`; edits belong in `./raft`.                            |
 | `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both. |
 | `cmd/server`, `cmd/client`                           | Stubs. The database, WAL, router, and RocksDB integration are not built yet.                                                                |
-| `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | CGO image with RocksDB (`librocksdb`). Server binary: `./cmd/server`.                                                                       |
+| `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Dev container stays up for `go test` / `go run`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8. |
 | `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                 |
 
 Storage engine: [grocksdb](https://github.com/linxGnu/grocksdb) (`github.com/linxGnu/grocksdb`). Do not implement an LSM, SSTables, or compaction. RocksDB runs on SERs only.
@@ -134,7 +134,7 @@ Linux is the primary environment. The Docker image is the reliable way to build 
 Run the raft package tests after any change under `raft/`:
 
 ```bash
-go test ./raft/...
+cd raft && go test ./...
 ```
 
 Run application tests from the module root. CGO and RocksDB headers must be present for packages that import grocksdb.
