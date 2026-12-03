@@ -32,6 +32,18 @@ docker compose exec dev go run ./cmd/client
 
 The client prints two lines and exits.
 
+## Five-node ALO-Consensus lifecycle demo
+
+Run a five-node in-memory cluster with three SERs and two LORs:
+
+```bash
+docker compose exec dev go run ./internal/cluster_demo
+```
+
+The demo prints election, quorum, replication, SER application, LOR log progress,
+and ReadIndex flow. It uses in-memory storage and transport; it is not a
+demonstration of disk durability, TCP, or a RocksDB GET.
+
 ## Raft tests
 
 `raft/` is its own Go module, so run tests from that directory:

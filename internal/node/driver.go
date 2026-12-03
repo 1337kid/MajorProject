@@ -1,8 +1,7 @@
 // Package node drives one etcd Raft node through the Ready/Advance loop.
 //
-// Snapshot installation is deferred. A Ready that contains a snapshot returns
-// ErrSnapshotUnsupported and is not advanced. AsyncStorageWrites must stay
-// disabled: the driver calls Advance only after it has finished the current Ready.
+// AsyncStorageWrites must stay disabled: the driver calls Advance only after
+// it has finished the current Ready.
 package node
 
 import (
@@ -44,6 +43,29 @@ type Applier interface {
 	Apply(entries []*pb.Entry) error
 }
 
+// SnapshotInstaller applies a persisted snapshot to the local state machine.
+// SnapshotStorage, when implemented by the DurableLog, persists the snapshot
+// before this installer reconstructs the state machine.
+type SnapshotInstaller interface {
+	Install(snapshot *pb.Snapshot) error
+}
+
+// SnapshotStorage persists a snapshot and coordinates it with the consensus log.
+type SnapshotStorage interface {
+	ApplySnapshot(snapshot *pb.Snapshot) error
+}
+
+// ReadStateHandler receives ReadIndex confirmations from Raft.
+type ReadStateHandler interface {
+	HandleReadStates(states []raft.ReadState)
+}
+
+// LifecycleObserver receives volatile Raft state changes for logging or status.
+type LifecycleObserver interface {
+	ObserveSoftState(state *raft.SoftState)
+	ObserveStatus(status raft.Status)
+}
+
 // raftNode is the subset of raft.Node this driver uses.
 type raftNode interface {
 	Ready() <-chan raft.Ready
@@ -53,29 +75,43 @@ type raftNode interface {
 	Propose(context.Context, []byte) error
 	ProposeConfChange(context.Context, pb.ConfChangeI) error
 	ApplyConfChange(pb.ConfChangeI) *pb.ConfState
+	TransferLeadership(context.Context, uint64, uint64)
+	ForgetLeader(context.Context) error
+	ReadIndex(context.Context, []byte) error
+	Status() raft.Status
+	ReportUnreachable(uint64)
+	ReportSnapshot(uint64, raft.SnapshotStatus)
 	Stop()
 }
 
 // Options configures a Driver. Role is kept here; it is not read back from
 // the Raft status API.
 type Options struct {
-	Node      raftNode
-	Role      raft.ReplicaRole
-	Log       DurableLog
-	Transport Transport
-	Applier   Applier
+	Node       raftNode
+	Role       raft.ReplicaRole
+	Log        DurableLog
+	Transport  Transport
+	Applier    Applier
+	Snapshots  SnapshotInstaller
+	ReadStates ReadStateHandler
+	Observer   LifecycleObserver
 }
 
 // Driver is the Ready/Advance loop for one local replica.
 type Driver struct {
-	node      raftNode
-	role      raft.ReplicaRole
-	log       DurableLog
-	transport Transport
-	applier   Applier
+	node       raftNode
+	role       raft.ReplicaRole
+	log        DurableLog
+	transport  Transport
+	applier    Applier
+	snapshots  SnapshotInstaller
+	readStates ReadStateHandler
+	observer   LifecycleObserver
 
 	raftProcessed uint64
 	stateApplied  uint64
+	snapshotIndex uint64
+	confState     *pb.ConfState
 	mu            sync.Mutex
 
 	stepc chan stepReq
@@ -92,16 +128,75 @@ type stepReq struct {
 
 // New returns a driver that stores role locally. Call Run to process Ready values.
 func New(opt Options) *Driver {
-	return &Driver{
-		node:      opt.Node,
-		role:      opt.Role,
-		log:       opt.Log,
-		transport: opt.Transport,
-		applier:   opt.Applier,
-		stepc:     make(chan stepReq),
-		tickc:     make(chan chan struct{}),
-		stopc:     make(chan struct{}),
+	if opt.Node == nil {
+		panic("node: nil Raft node")
 	}
+	if opt.Log == nil {
+		panic("node: nil durable log")
+	}
+	if opt.Transport == nil {
+		panic("node: nil transport")
+	}
+	return &Driver{
+		node:       opt.Node,
+		role:       opt.Role,
+		log:        opt.Log,
+		transport:  opt.Transport,
+		applier:    opt.Applier,
+		snapshots:  opt.Snapshots,
+		readStates: opt.ReadStates,
+		observer:   opt.Observer,
+		stepc:      make(chan stepReq),
+		tickc:      make(chan chan struct{}),
+		stopc:      make(chan struct{}),
+	}
+}
+
+// Status returns a snapshot of the local Raft state.
+func (d *Driver) Status() raft.Status {
+	return d.node.Status()
+}
+
+// TransferLeadership asks Raft to move leadership to transferee.
+func (d *Driver) TransferLeadership(ctx context.Context, lead, transferee uint64) {
+	d.node.TransferLeadership(ctx, lead, transferee)
+}
+
+// ForgetLeader makes this follower leaderless until it observes an election.
+func (d *Driver) ForgetLeader(ctx context.Context) error {
+	return d.node.ForgetLeader(ctx)
+}
+
+// ReadIndex starts a linearizable-read confirmation.
+func (d *Driver) ReadIndex(ctx context.Context, requestContext []byte) error {
+	return d.node.ReadIndex(ctx, requestContext)
+}
+
+// ReportUnreachable reports a peer transport failure to Raft.
+func (d *Driver) ReportUnreachable(id uint64) {
+	d.node.ReportUnreachable(id)
+}
+
+// ReportSnapshot reports snapshot transfer success or failure to Raft.
+func (d *Driver) ReportSnapshot(id uint64, status raft.SnapshotStatus) {
+	d.node.ReportSnapshot(id, status)
+}
+
+// SnapshotIndex is the highest installed snapshot index.
+func (d *Driver) SnapshotIndex() uint64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.snapshotIndex
+}
+
+// ConfState returns the latest configuration applied to this node.
+func (d *Driver) ConfState() pb.ConfState {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.confState == nil {
+		return pb.ConfState{}
+	}
+	return *proto.Clone(d.confState).(*pb.ConfState)
 }
 
 // RaftProcessedIndex is the highest committed index the driver has finished
@@ -211,15 +306,43 @@ func (d *Driver) process(rd raft.Ready) error {
 		return err
 	}
 	if !raft.IsEmptySnap(rd.Snapshot) {
-		return ErrSnapshotUnsupported
+		if d.snapshots == nil {
+			return ErrSnapshotUnsupported
+		}
+		if err := d.snapshots.Install(rd.Snapshot); err != nil {
+			return err
+		}
+		d.mu.Lock()
+		d.snapshotIndex = rd.Snapshot.GetMetadata().GetIndex()
+		d.confState = proto.Clone(rd.Snapshot.GetMetadata().GetConfState()).(*pb.ConfState)
+		d.mu.Unlock()
 	}
 	if len(rd.Messages) > 0 {
 		if err := d.transport.Send(rd.Messages); err != nil {
+			for _, msg := range rd.Messages {
+				if msg.GetType() == pb.MsgSnap {
+					d.node.ReportSnapshot(msg.GetTo(), raft.SnapshotFailure)
+				}
+			}
 			return err
+		}
+		for _, msg := range rd.Messages {
+			if msg.GetType() == pb.MsgSnap {
+				d.node.ReportSnapshot(msg.GetTo(), raft.SnapshotFinish)
+			}
 		}
 	}
 	if err := d.walk(rd.CommittedEntries); err != nil {
 		return err
+	}
+	if len(rd.ReadStates) > 0 && d.readStates != nil {
+		d.readStates.HandleReadStates(rd.ReadStates)
+	}
+	if rd.SoftState != nil && d.observer != nil {
+		d.observer.ObserveSoftState(rd.SoftState)
+	}
+	if d.observer != nil {
+		d.observer.ObserveStatus(d.node.Status())
 	}
 	d.node.Advance()
 	return nil
@@ -234,6 +357,13 @@ func (d *Driver) persist(rd raft.Ready) error {
 	if len(rd.Entries) > 0 {
 		if err := d.log.Append(rd.Entries); err != nil {
 			return err
+		}
+	}
+	if !raft.IsEmptySnap(rd.Snapshot) {
+		if storage, ok := d.log.(SnapshotStorage); ok {
+			if err := storage.ApplySnapshot(rd.Snapshot); err != nil {
+				return err
+			}
 		}
 	}
 	if rd.MustSync {
@@ -252,15 +382,27 @@ func (d *Driver) walk(entries []*pb.Entry) error {
 			if err := proto.Unmarshal(e.GetData(), &cc); err != nil {
 				return err
 			}
-			d.node.ApplyConfChange(&cc)
+			confState := d.node.ApplyConfChange(&cc)
+			d.mu.Lock()
+			d.confState = proto.Clone(confState).(*pb.ConfState)
+			d.mu.Unlock()
 		case pb.EntryConfChangeV2:
 			var cc pb.ConfChangeV2
 			if err := proto.Unmarshal(e.GetData(), &cc); err != nil {
 				return err
 			}
-			d.node.ApplyConfChange(&cc)
+			confState := d.node.ApplyConfChange(&cc)
+			d.mu.Lock()
+			d.confState = proto.Clone(confState).(*pb.ConfState)
+			d.mu.Unlock()
 		default:
+			if e.GetData() == nil {
+				break
+			}
 			if d.role == raft.ReplicaRoleSER {
+				if d.applier == nil {
+					return errors.New("node: nil applier for SER")
+				}
 				if err := d.applier.Apply([]*pb.Entry{e}); err != nil {
 					return err
 				}

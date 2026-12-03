@@ -23,14 +23,15 @@ Central goal: cut redundant storage-engine I/O and state-machine work versus sym
 
 Module: `github.com/1337kid/MajorProject` (Go 1.26).
 
-| Path                                                 | Role                                                                                                                                        |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `go.mod`                                             | `replace go.etcd.io/raft/v3 => ./raft`. Application code imports `go.etcd.io/raft/v3`; edits belong in `./raft`.                            |
-| `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both. |
+| Path                                                 | Role                                                                                                                                                    |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `go.mod`                                             | `replace go.etcd.io/raft/v3 => ./raft`. Application code imports `go.etcd.io/raft/v3`; edits belong in `./raft`.                                        |
+| `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both.             |
 | `internal/node/`                                     | Single-node Ready/Advance driver and in-memory consensus-log test support. WAL, transport, and RocksDB implementations are supplied through interfaces. |
-| `cmd/server`, `cmd/client`                           | Stubs. The database, WAL, router, and RocksDB integration are not built yet.                                                                |
-| `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Dev container stays up for `go test` / `go run`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8. |
-| `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                 |
+| `internal/cluster_demo/`                             | Five-node in-memory ALO lifecycle example (three SERs and two LORs); not production storage or transport.                                               |
+| `cmd/server`, `cmd/client`                           | Stubs. The database, WAL, router, and RocksDB integration are not built yet.                                                                            |
+| `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Dev container stays up for `go test` / `go run`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8.                                              |
+| `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                             |
 
 Storage engine: [grocksdb](https://github.com/linxGnu/grocksdb) (`github.com/linxGnu/grocksdb`). Do not implement an LSM, SSTables, or compaction. RocksDB runs on SERs only.
 
@@ -50,7 +51,9 @@ The current fork has the following local implementation:
 - `internal/node.Driver` rejects normal writes locally for a LOR with `ErrLORCannotAcceptWrites`, so no write is proposed to Raft.
 - The Ready/Advance driver persists HardState and log entries, calls `Sync` only when `Ready.MustSync` is true, sends persisted messages, applies committed normal entries on SERs only, and calls `Advance` only after the current Ready succeeds.
 - The driver tracks `RaftProcessedIndex` separately from `StateAppliedIndex`. A LOR advances the former for committed entries it skipped and does not advance the latter.
-- Snapshot handling is intentionally not implemented: a non-empty `Ready.Snapshot` returns `ErrSnapshotUnsupported`, leaves the Ready unadvanced, and does not install snapshot state or truncate the WAL.
+- Snapshot handling is lifecycle-integrated through optional `SnapshotStorage` and `SnapshotInstaller` implementations. A non-empty `Ready.Snapshot` is persisted through `SnapshotStorage` and installed through `SnapshotInstaller` before `Advance`; without an installer, `ErrSnapshotUnsupported` leaves the Ready unadvanced.
+- ReadIndex confirmations are delivered from `Ready.ReadStates` through `ReadStateHandler`; volatile soft-state and status updates are available through `LifecycleObserver`.
+- The driver exposes leadership transfer, forget-leader, ReadIndex, peer unreachable, and snapshot-report operations through its public lifecycle methods.
 - AsyncStorageWrites must remain disabled: the driver does not read or advance past a Ready until persistence and required state-machine work for that Ready complete.
 - `internal/node.memLog` is test support only. It replaces conflicting uncommitted suffixes, but it is not a durable consensus WAL.
 

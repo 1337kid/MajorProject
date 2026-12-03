@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -148,6 +149,63 @@ func TestSnapshotIsRejectedAndNotAdvanced(t *testing.T) {
 	require.Zero(t, d.StateAppliedIndex())
 }
 
+func TestSnapshotIsInstalledAndPersisted(t *testing.T) {
+	events := newEventLog()
+	log := &snapshotRecordingLog{
+		recordingLog: recordingLog{memLog: newMemLog(), events: events},
+	}
+	installer := &recordingSnapshotInstaller{events: events}
+	node := newFakeNode(events)
+	d := New(Options{
+		Node:      node,
+		Role:      raft.ReplicaRoleSER,
+		Log:       log,
+		Transport: &recordingTransport{events: events},
+		Applier:   &recordingApplier{events: events},
+		Snapshots: installer,
+	})
+	rd := readyWith(t, "a", true)
+	rd.Snapshot = &pb.Snapshot{
+		Metadata: &pb.SnapshotMetadata{
+			Index:     new(uint64(4)),
+			Term:      new(uint64(2)),
+			ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}},
+		},
+	}
+
+	require.NoError(t, d.process(rd))
+	require.Equal(t, []string{"hardstate", "entries", "snapshot", "sync", "install-snapshot", "send", "apply:a", "advance"}, events.snapshot())
+	require.Equal(t, uint64(4), d.SnapshotIndex())
+	confState := d.ConfState()
+	require.Equal(t, []uint64{1, 2, 3}, confState.GetVoters())
+}
+
+func TestReadStatesAndNOOPsAreHandled(t *testing.T) {
+	events := newEventLog()
+	readStates := &recordingReadStateHandler{events: events}
+	node := newFakeNode(events)
+	d := New(Options{
+		Node:       node,
+		Role:       raft.ReplicaRoleSER,
+		Log:        &recordingLog{memLog: newMemLog(), events: events},
+		Transport:  &recordingTransport{events: events},
+		Applier:    &recordingApplier{events: events},
+		ReadStates: readStates,
+	})
+	rd := raft.Ready{
+		ReadStates: []raft.ReadState{{Index: 7, RequestCtx: []byte("read-1")}},
+		CommittedEntries: []*pb.Entry{
+			{Index: new(uint64(1)), Term: new(uint64(1)), Type: pb.EntryNormal.Enum()},
+			{Index: new(uint64(2)), Term: new(uint64(1)), Type: pb.EntryNormal.Enum(), Data: []byte("put")},
+		},
+	}
+
+	require.NoError(t, d.process(rd))
+	require.Equal(t, uint64(2), d.RaftProcessedIndex())
+	require.Equal(t, uint64(2), d.StateAppliedIndex())
+	require.Equal(t, []string{"apply:put", "read-state:7:read-1", "advance"}, events.snapshot())
+}
+
 func TestStepTickAndStop(t *testing.T) {
 	events := newEventLog()
 	node := newFakeNode(events)
@@ -254,6 +312,34 @@ func (l *recordingLog) Sync() error {
 	return l.memLog.Sync()
 }
 
+type snapshotRecordingLog struct {
+	recordingLog
+}
+
+func (l *snapshotRecordingLog) ApplySnapshot(*pb.Snapshot) error {
+	l.events.add("snapshot")
+	return nil
+}
+
+type recordingSnapshotInstaller struct {
+	events *eventLog
+}
+
+func (i *recordingSnapshotInstaller) Install(*pb.Snapshot) error {
+	i.events.add("install-snapshot")
+	return nil
+}
+
+type recordingReadStateHandler struct {
+	events *eventLog
+}
+
+func (h *recordingReadStateHandler) HandleReadStates(states []raft.ReadState) {
+	for _, state := range states {
+		h.events.add("read-state:" + fmt.Sprint(state.Index) + ":" + string(state.RequestCtx))
+	}
+}
+
 type blockingLog struct {
 	recordingLog
 	entered chan struct{}
@@ -356,6 +442,18 @@ func (f *fakeNode) ApplyConfChange(pb.ConfChangeI) *pb.ConfState {
 	f.events.add("conf")
 	return &pb.ConfState{}
 }
+
+func (f *fakeNode) TransferLeadership(context.Context, uint64, uint64) {}
+
+func (f *fakeNode) ForgetLeader(context.Context) error { return nil }
+
+func (f *fakeNode) ReadIndex(context.Context, []byte) error { return nil }
+
+func (f *fakeNode) Status() raft.Status { return raft.Status{} }
+
+func (f *fakeNode) ReportUnreachable(uint64) {}
+
+func (f *fakeNode) ReportSnapshot(uint64, raft.SnapshotStatus) {}
 
 func (f *fakeNode) Stop() { f.events.add("node-stop") }
 
