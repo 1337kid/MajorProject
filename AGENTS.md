@@ -1,0 +1,151 @@
+# AGENTS.md
+
+Instructions for coding agents working on this repository.
+
+The architectural source of truth is [summary.md](summary.md) (condensed SRS and SDD). This file states what is already in the tree, which invariants must not be broken, and how to change the vendored Raft library. When `summary.md` and this file disagree on requirements, follow `summary.md` and update this file.
+
+## What this project is
+
+A fault-tolerant, strongly consistent, sharded key-value database. Each shard is an independent consensus group running **ALO-Consensus** (Asymmetric Log-Oriented Consensus): a Raft-compatible protocol that separates log durability from state-machine execution.
+
+Two replica roles:
+
+| Role                              | Consensus and WAL                                      | RocksDB state machine                     | Ordinary reads                                                       | Write-serving leader                                                                                   |
+| --------------------------------- | ------------------------------------------------------ | ----------------------------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| **SER** (State-Executing Replica) | Yes                                                    | Applies committed entries                 | Yes, when leadership or a valid read lease says the state is current | Yes. The normal operational leader must be a SER                                                       |
+| **LOR** (Log-Oriented Replica)    | Yes. Votes, persists log entries, counts toward quorum | No. Does not apply ordinary committed ops | No                                                                   | No. If an LOR wins an election, do not serve client writes until leadership moves to an up-to-date SER |
+
+Client operations: `PUT`, `GET`, `DELETE`. Clients must not need to know which machine holds a key. Routing uses a versioned Shard Map.
+
+Central goal: cut redundant storage-engine I/O and state-machine work versus symmetric Raft, without weakening Raft safety, linearizable reads, or the supported failure model.
+
+## Repository layout
+
+Module: `github.com/1337kid/MajorProject` (Go 1.26).
+
+| Path                                                 | Role                                                                                                                                        |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `go.mod`                                             | `replace go.etcd.io/raft/v3 => ./raft`. Application code imports `go.etcd.io/raft/v3`; edits belong in `./raft`.                            |
+| `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both. |
+| `cmd/server`, `cmd/client`                           | Stubs. The database, WAL, router, and RocksDB integration are not built yet.                                                                |
+| `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | CGO image with RocksDB (`librocksdb`). Server binary: `./cmd/server`.                                                                       |
+| `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                 |
+
+Storage engine: [grocksdb](https://github.com/linxGnu/grocksdb) (`github.com/linxGnu/grocksdb`). Do not implement an LSM, SSTables, or compaction. RocksDB runs on SERs only.
+
+`CGO_ENABLED=1` is required wherever grocksdb is linked.
+
+## etcd Raft is not ALO-Consensus yet
+
+The library in `raft/` is upstream etcd Raft. Preserve its safety properties and its deterministic state-machine style (same state and input produce the same messages and state). Network and disk stay outside the library, as today.
+
+**Do not model an LOR as an etcd learner.** Learners (`ConfState.Learners`, `Progress.IsLearner`) do not vote and do not count toward quorum. An LOR must vote, persist the replicated log, and count toward `floor(N/2)+1`. Mapping LOR onto learner breaks the design.
+
+Expected library changes (design them explicitly; several are still unspecified in the SRS/SDD):
+
+- A replica role (SER vs LOR) distinct from voter vs learner, carried in configuration and visible to the node.
+- Both roles remain voters for election and commit quorums.
+- The write-serving leader must be a SER. An LOR that wins an election must not accept normal client proposals. Promotion or leadership transfer to an up-to-date SER is required before write service resumes. The exact protocol is not fully specified; do not invent it silently (see below).
+- Application of committed entries to RocksDB stays in the database process, not inside `raft/`. The library already surfaces committed entries for the caller to apply. SERs apply them; LORs advance consensus state and keep the WAL, and skip RocksDB.
+
+Keep upstream tests passing unless a change intentionally alters protocol behavior. Add tests for the new role, quorum membership, and the SER leadership constraint. Upstream datadriven tests under `raft/testdata/` and `raft/rafttest/` are part of the safety net; update them when outputs change for a real reason, and say why in the commit or PR.
+
+Protobuf changes under `raft/raftpb/` must stay generated-code consistent (`raft/scripts/genproto.sh`). Do not hand-edit `raft.pb.go` as the long-term source.
+
+## Hard invariants
+
+1. Consensus participation and state-machine execution stay separate.
+2. Every SER and every LOR persists a consensus WAL and acknowledges an entry only after that persistence succeeds.
+3. Only durable acknowledgments count toward commit quorum.
+4. Only SERs apply committed `NORMAL_OP` entries to RocksDB, in log order. `last_applied <= commit_index`. An entry is applied at most once across restarts.
+5. LORs do not serve ordinary reads from local materialized state.
+6. The operational write-serving leader is a SER.
+7. A minority partition must not commit writes.
+8. Committed entries are not lost within the supported failure model. Only a sufficiently up-to-date log may win an election.
+9. Each shard is its own consensus group. Do not broadcast a key request to unrelated shards.
+10. Linearizable point reads: a leader confirms leadership (heartbeat quorum or a valid lease), obtains a ReadIndex, and waits until `last_applied >= ReadIndex` before `Get`. Follower SER reads are optional and only when the leader has established that the follower is current enough. Never weaken reads for throughput.
+11. The consensus WAL and RocksDB’s internal WAL are different logs. `WriteOptions.disableWAL = true` is a proposed optimization for bulk apply batches, not a default. Crash recovery must still rebuild SER state from a snapshot plus the consensus log.
+12. Do not replace RocksDB, and do not bypass quorum.
+
+Correctness outranks throughput. In particular: log durability and ordering, term and index checks, quorum, commit index, applied index, duplicate client requests (`client_id`, `sequence_num`), crash recovery, leader change, snapshot boundaries, and linearizable reads.
+
+## Logical model
+
+Implement these fields even if Go structs gain persistence, network, or concurrency fields.
+
+**Log entry.** `term`, `index`, `type` (`NORMAL_OP`, `SPLIT_OP`, `CONFIG_CHANGE`, `NOOP`), `key`, `value`, `client_id`, `sequence_num`. Client ops are PUT and DELETE inside `NORMAL_OP`.
+
+**Node.** `node_id`, replica role (SER or LOR), consensus role (follower, candidate, leader), `current_term`, `voted_for`, `commit_index`, `last_applied`, log.
+
+**Shard descriptor.** `shard_id`, key range (`start_key`, `end_key`), `config_version`, SER endpoints, LOR endpoints, current leader.
+
+**Write path.** Router picks the shard, request goes to the SER leader, leader appends the consensus WAL, AppendEntries go to every peer, followers check previous index and term, truncate conflicting uncommitted suffixes, persist, and ack. Commit after a majority and Raft’s commit rules. SERs apply with `rocksdb::WriteBatch` (PUT → Put, DELETE → Delete). LORs skip apply. Then the leader responds. Order of committed operations is preserved.
+
+**Read path.** Router, then leader (or a leased follower SER). Never an LOR.
+
+**Recovery.** Leader loss: election, then a SER resumes writes; committed data remains. Follower catch-up: replicate the missing suffix. If the log was compacted, install a SER snapshot and resume from the snapshot boundary. RocksDB `IngestExternalFile` is an allowed fast path for data movement, not a requirement to skip consistency checks.
+
+**Sharding.** Background split when a shard crosses configured thresholds (key count, bytes, QPS, skew): choose a boundary, commit `SPLIT_OP` on the parent group, create two child ranges, update the Shard Map. Rebalancing should move as little data as practical. Ownership transfer must not serve the same key from two shards or from none.
+
+## Decisions the SRS/SDD do not make
+
+Do not fill these in by coding as if they were specified. Name the gap, list alternatives and their effect on safety, recommend one approach that preserves the architecture, and mark the recommendation as a recommendation.
+
+- Consensus WAL layout: framing, checksums, segments, fsync policy, partial-write recovery, compaction, concurrency.
+- Exact AppendEntries and RequestVote payloads beyond what etcd raft already defines, and how SER/LOR membership is stored in conf change.
+- SER promotion and leadership transfer after an LOR wins an election, including how that SER reconstructs RocksDB state.
+- Full crash protocol tying consensus WAL, `last_applied`, snapshots, and RocksDB files.
+- Snapshot metadata, boundary term and index, atomic install, WAL truncation, and interrupted install.
+- How the Shard Map is replicated and how split ownership becomes atomic.
+
+Inspect the code before proposing a new module. Do not duplicate etcd raft’s log, quorum, or conf-change machinery in the application if the library already provides it. Extend `raft/` when the behavior is consensus safety; keep WAL files, networking, routing, and RocksDB in the database.
+
+## How to implement
+
+For each substantial component, before writing a large change:
+
+1. State its responsibility, inputs, outputs, and which layer it sits in (client API, shard router, consensus, WAL, state machine).
+2. State persistence and concurrency requirements.
+3. Implement in small steps with unit tests.
+4. Where the component can crash or lose a peer, test recovery.
+
+Suggested build order, unless the user directs otherwise:
+
+1. Durable consensus WAL usable as etcd raft `Storage` (both roles).
+2. SER/LOR role in the raft fork, with tests that LORs vote and that an LOR is not the write-serving leader.
+3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not.
+4. Linearizable GET on the SER leader.
+5. Restart and follower catch-up, then snapshots.
+6. Multi-shard routing and Shard Map.
+7. Membership change, split, rebalancing.
+8. Benchmarks versus a symmetric all-SER configuration.
+
+Client interface may be CLI, gRPC, or HTTP. None is mandated. Pick one, document it, and keep placement hidden from normal clients.
+
+Linux is the primary environment. The Docker image is the reliable way to build with RocksDB. Windows and macOS are in scope only as far as the existing toolchain allows; do not block core work on them.
+
+## Testing
+
+- Unit: WAL append and recovery, truncation, term and index checks, quorum math, RocksDB wrapper, apply-once, role handling.
+- Consistency: crashes, partitions, leader changes, and concurrent requests. Jepsen-style or equivalent linearizability checks are a project requirement, not an optional extra.
+- Chaos: `SIGKILL` and partitions; committed keys must remain.
+- Performance, when asked to evaluate: throughput, average / P95 / P99 latency, failover time, recovery time, disk write amplification, storage footprint, rebalancing bytes. Compare symmetric Raft (all SER) with ALO configurations. YCSB A–F is the named workload set.
+
+Run the raft package tests after any change under `raft/`:
+
+```bash
+go test ./raft/...
+```
+
+Run application tests from the module root. CGO and RocksDB headers must be present for packages that import grocksdb.
+
+## Working style
+
+- Read the surrounding code and `summary.md` before editing. Match existing etcd raft style inside `raft/` (Apache-licensed upstream). New application code should stay idiomatic Go.
+- Do not revert or reformat unrelated raft files.
+- Do not commit unless the user asks.
+- Do not weaken a test to go green.
+- Comments only where the safety argument is not obvious from the code.
+- Protobuf and conf-change changes need tests at the raft layer and at the node that consumes them.
+
+If a change would let an LOR apply ordinary writes, serve stale reads, commit without a durable majority, or elect a write leader that is not a SER, stop and redesign.
