@@ -28,8 +28,9 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | `go.mod`                                             | `replace go.etcd.io/raft/v3 => ./raft`. Application code imports `go.etcd.io/raft/v3`; edits belong in `./raft`.                                        |
 | `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both.             |
 | `internal/node/`                                     | Single-node Ready/Advance driver and in-memory consensus-log test support. WAL, transport, and RocksDB implementations are supplied through interfaces. |
+| `internal/storage/`                                  | RocksDB storage abstraction for SERs: CRUD, atomic `WriteBatch`, `applied_index` and snapshot metadata, and checkpoint creation/restoration.            |
 | `internal/cluster_demo/`                             | Five-node in-memory ALO lifecycle example (three SERs and two LORs); not production storage or transport.                                               |
-| `cmd/server`, `cmd/client`                           | Stubs. The database, WAL, router, and RocksDB integration are not built yet.                                                                            |
+| `cmd/server`, `cmd/client`                           | Stubs. The database server, durable consensus WAL, and router are not wired yet.                                                                        |
 | `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Run Go commands via `docker compose exec dev`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8.                                                |
 | `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                             |
 
@@ -136,7 +137,7 @@ Suggested build order, unless the user directs otherwise:
 
 1. Durable consensus WAL usable as etcd raft `Storage` (both roles).
 2. SER/LOR role in the raft fork, with tests that LORs vote and that an LOR is not the write-serving leader. The local role is implemented and tested; membership replication and transfer remain.
-3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. A Ready/Advance driver is implemented and tested in `internal/node`; RocksDB and a durable WAL transport implementation remain.
+3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. A Ready/Advance driver is implemented and tested in `internal/node`, and the RocksDB storage abstraction is implemented and tested in `internal/storage`; wiring them together and building a durable WAL and transport remain.
 4. Linearizable GET on the SER leader.
 5. Restart and follower catch-up, then snapshots.
 6. Multi-shard routing and Shard Map.
@@ -172,6 +173,7 @@ The latest role and node-driver coverage includes:
 
 - `raft/replica_role_test.go`: LOR voters, LOR and SER leader proposal behavior, and configuration-change proposals.
 - `internal/node/driver_test.go`: local LOR write rejection, persist-before-send ordering, conflicting suffix replacement, Ready serialization, SER-only application, snapshot rejection, and a live single-node proposal.
+- `internal/storage/rocksdb_test.go`: RocksDB initialization, CRUD, atomic `WriteBatch`, reopen persistence, `ApplyBatch`/`AppliedIndex` crash-recovery idempotency, checkpoint creation/restoration, and resource cleanup.
 
 ## Working style
 
