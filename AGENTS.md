@@ -29,6 +29,7 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both.             |
 | `internal/node/`                                     | Single-node Ready/Advance driver, file-backed Raft WAL/storage, and in-memory consensus-log test support. Transport and RocksDB are supplied through interfaces. |
 | `internal/storage/`                                  | RocksDB storage abstraction for SERs: CRUD, atomic `WriteBatch`, `applied_index` and snapshot metadata, and checkpoint creation/restoration.            |
+| `internal/transport/`                                | Framed TCP transport for Raft messages: CRC32C-checked protobuf wire codec, inbound listener, and per-peer reconnecting outbound senders.               |
 | `internal/cluster_demo/`                             | Five-node in-memory ALO lifecycle example (three SERs and two LORs); not production storage or transport.                                               |
 | `cmd/server`, `cmd/client`                           | Stubs. The database server, durable consensus WAL, and router are not wired yet.                                                                        |
 | `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Run Go commands via `docker compose exec dev`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8.                                                |
@@ -65,6 +66,7 @@ The current fork has the following local implementation:
 - AsyncStorageWrites must remain disabled: the driver does not read or advance past a Ready until persistence and required state-machine work for that Ready complete.
 - `internal/node.memLog` is test support only. It replaces conflicting uncommitted suffixes, but it is not a durable consensus WAL.
 - `internal/node.WAL` implements `DurableLog`, `SnapshotStorage`, and the vendored `raft.Storage`. It uses CRC32C-framed protobuf records, truncates incomplete trailing frames during recovery, and fails on complete-record corruption.
+- `internal/transport.TCPTransport` implements `node.Transport` over TCP using length-prefixed, CRC32C-checked protobuf frames, bounded per-peer outbound queues with exponential reconnect backoff, and `PeerReporter` notifications (`ReportUnreachable` / `ReportSnapshot`) so transient peer failures do not stop the Ready loop.
 
 The remaining library and integration gaps include:
 
@@ -138,7 +140,7 @@ Suggested build order, unless the user directs otherwise:
 
 1. Production WAL lifecycle decisions such as segmentation and physical compaction, plus durable integration in a running server (both roles).
 2. SER/LOR role in the raft fork, with tests that LORs vote and that an LOR is not the write-serving leader. The local role is implemented and tested; membership replication and transfer remain.
-3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. The Ready/Advance driver, file-backed Raft storage, and RocksDB storage abstraction are implemented and tested; wiring them together and adding transport remain.
+3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. The Ready/Advance driver, file-backed Raft storage, RocksDB storage abstraction, and TCP transport are implemented and tested; wiring them together into `cmd/server` remains.
 4. Linearizable GET on the SER leader.
 5. Restart and follower catch-up, then snapshots.
 6. Multi-shard routing and Shard Map.
@@ -175,6 +177,7 @@ The latest role and node-driver coverage includes:
 - `raft/replica_role_test.go`: LOR voters, LOR and SER leader proposal behavior, and configuration-change proposals.
 - `internal/node/driver_test.go`: local LOR write rejection, persist-before-send ordering, conflicting suffix replacement, Ready serialization, SER-only application, snapshot rejection, and a live single-node proposal.
 - `internal/storage/rocksdb_test.go`: RocksDB initialization, CRUD, atomic `WriteBatch`, reopen persistence, `ApplyBatch`/`AppliedIndex` crash-recovery idempotency, checkpoint creation/restoration, and resource cleanup.
+- `internal/transport/codec_test.go` and `internal/transport/tcp_test.go`: Raft frame serialization/deserialization, size/corruption checks, unreachable-peer isolation, peer restart reconnection, and a live 3-node (`2 SER + 1 LOR`) `Driver` + `WAL` + `TCPTransport` cluster with follower crash/restart catch-up.
 
 ## Working style
 
