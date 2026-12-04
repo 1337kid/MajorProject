@@ -27,7 +27,7 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `go.mod`                                             | `replace go.etcd.io/raft/v3 => ./raft`. Application code imports `go.etcd.io/raft/v3`; edits belong in `./raft`.                                        |
 | `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both.             |
-| `internal/node/`                                     | Single-node Ready/Advance driver and in-memory consensus-log test support. WAL, transport, and RocksDB implementations are supplied through interfaces. |
+| `internal/node/`                                     | Single-node Ready/Advance driver, file-backed Raft WAL/storage, and in-memory consensus-log test support. Transport and RocksDB are supplied through interfaces. |
 | `internal/storage/`                                  | RocksDB storage abstraction for SERs: CRUD, atomic `WriteBatch`, `applied_index` and snapshot metadata, and checkpoint creation/restoration.            |
 | `internal/cluster_demo/`                             | Five-node in-memory ALO lifecycle example (three SERs and two LORs); not production storage or transport.                                               |
 | `cmd/server`, `cmd/client`                           | Stubs. The database server, durable consensus WAL, and router are not wired yet.                                                                        |
@@ -64,6 +64,7 @@ The current fork has the following local implementation:
 - The driver exposes leadership transfer, forget-leader, ReadIndex, peer unreachable, and snapshot-report operations through its public lifecycle methods.
 - AsyncStorageWrites must remain disabled: the driver does not read or advance past a Ready until persistence and required state-machine work for that Ready complete.
 - `internal/node.memLog` is test support only. It replaces conflicting uncommitted suffixes, but it is not a durable consensus WAL.
+- `internal/node.WAL` implements `DurableLog`, `SnapshotStorage`, and the vendored `raft.Storage`. It uses CRC32C-framed protobuf records, truncates incomplete trailing frames during recovery, and fails on complete-record corruption.
 
 The remaining library and integration gaps include:
 
@@ -115,7 +116,7 @@ Implement these fields even if Go structs gain persistence, network, or concurre
 
 Do not fill these in by coding as if they were specified. Name the gap, list alternatives and their effect on safety, recommend one approach that preserves the architecture, and mark the recommendation as a recommendation.
 
-- Consensus WAL layout: framing, checksums, segments, fsync policy, partial-write recovery, compaction, concurrency.
+- Production WAL lifecycle: segmentation, physical compaction, and multi-process ownership. The current record framing, checksum, sync, and tail-recovery behavior is documented in `summary.md`.
 - Exact AppendEntries and RequestVote payloads beyond what etcd raft already defines, and how SER/LOR membership is stored in conf change.
 - SER promotion and leadership transfer after an LOR wins an election, including how that SER reconstructs RocksDB state.
 - Full crash protocol tying consensus WAL, `last_applied`, snapshots, and RocksDB files.
@@ -135,9 +136,9 @@ For each substantial component, before writing a large change:
 
 Suggested build order, unless the user directs otherwise:
 
-1. Durable consensus WAL usable as etcd raft `Storage` (both roles).
+1. Production WAL lifecycle decisions such as segmentation and physical compaction, plus durable integration in a running server (both roles).
 2. SER/LOR role in the raft fork, with tests that LORs vote and that an LOR is not the write-serving leader. The local role is implemented and tested; membership replication and transfer remain.
-3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. A Ready/Advance driver is implemented and tested in `internal/node`, and the RocksDB storage abstraction is implemented and tested in `internal/storage`; wiring them together and building a durable WAL and transport remain.
+3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. The Ready/Advance driver, file-backed Raft storage, and RocksDB storage abstraction are implemented and tested; wiring them together and adding transport remain.
 4. Linearizable GET on the SER leader.
 5. Restart and follower catch-up, then snapshots.
 6. Multi-shard routing and Shard Map.

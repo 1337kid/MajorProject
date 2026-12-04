@@ -350,6 +350,24 @@ The SRS and SDD specify the logical WAL responsibilities but do not fully define
 
 Do not assume these details have already been decided.
 
+### Current repository implementation
+
+`internal/node.WAL` is the current disk-backed implementation of `DurableLog`,
+`SnapshotStorage`, and the vendored `raft.Storage` interface. It stores protobuf
+HardState, entry batches, and snapshots in one append-only file. Each record is
+framed as a big-endian 32-bit payload length, its bitwise complement, a
+record-type byte plus payload, and a CRC32C checksum over the header, type, and
+payload. `Sync` synchronizes preceding records; closing also synchronizes
+pending writes.
+
+Recovery replays complete records in order, truncates an incomplete final
+frame, and fails on complete records with invalid checksums or payloads. A
+HardState commit index remains separate from the last log index; recovery
+rejects a HardState that commits beyond the recovered log. Applying a snapshot
+persists it and compacts the in-memory prefix, retaining a suffix only when its
+boundary term matches. Old WAL records are not physically reclaimed, so
+segmentation and crash-safe file compaction remain future production decisions.
+
 ---
 
 ## 6. Write Operation Lifecycle
