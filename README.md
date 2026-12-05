@@ -34,15 +34,16 @@ The client prints two lines and exits.
 
 ## Five-node ALO-Consensus lifecycle demo
 
-Run a five-node in-memory cluster with three SERs and two LORs:
+Run a five-node TCP cluster with three SERs and two LORs:
 
 ```bash
 docker compose exec dev go run ./internal/cluster_demo
 ```
 
 The demo prints election, quorum, replication, SER application, LOR log progress,
-and ReadIndex flow. It uses in-memory storage and transport; it is not a
-demonstration of disk durability, TCP, or a RocksDB GET.
+and ReadIndex flow. It uses TCP between localhost nodes and temporary file-backed
+WALs. SER state-machine application is demonstrated with an in-memory applier,
+not RocksDB; the WAL files are removed when the demo exits.
 
 ## Raft tests
 

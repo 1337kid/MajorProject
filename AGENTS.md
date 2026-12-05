@@ -30,7 +30,7 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | `internal/node/`                                     | Single-node Ready/Advance driver, file-backed Raft WAL/storage, and in-memory consensus-log test support. Transport and RocksDB are supplied through interfaces. |
 | `internal/storage/`                                  | RocksDB storage abstraction for SERs: CRUD, atomic `WriteBatch`, `applied_index` and snapshot metadata, and checkpoint creation/restoration.            |
 | `internal/transport/`                                | Framed TCP transport for Raft messages: CRC32C-checked protobuf wire codec, inbound listener, and per-peer reconnecting outbound senders.               |
-| `internal/cluster_demo/`                             | Five-node in-memory ALO lifecycle example (three SERs and two LORs); not production storage or transport.                                               |
+| `internal/cluster_demo/`                             | Five-node localhost TCP ALO lifecycle example (three SERs and two LORs), using temporary file-backed WALs and an in-memory demo applier.                |
 | `cmd/server`, `cmd/client`                           | Stubs. The database server, durable consensus WAL, and router are not wired yet.                                                                        |
 | `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Run Go commands via `docker compose exec dev`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8.                                                |
 | `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                             |
