@@ -67,6 +67,8 @@ The current fork has the following local implementation:
 - AsyncStorageWrites must remain disabled: the driver does not read or advance past a Ready until persistence and required state-machine work for that Ready complete.
 - `internal/node.memLog` is test support only. It replaces conflicting uncommitted suffixes, but it is not a durable consensus WAL.
 - `internal/node.WAL` implements `DurableLog`, `SnapshotStorage`, and the vendored `raft.Storage`. It uses CRC32C-framed protobuf records, truncates incomplete trailing frames during recovery, and fails on complete-record corruption.
+- `internal/node.RoleMap` tracks member replica roles (`SER`/`LOR`) via JSON `ConfChangeRoleContext` in `pb.ConfChange.Context` / `ConfChangeV2.Context`, keeping LORs as normal voters (`ConfChangeAddNode`) and ignoring learners. `Driver.walk` updates `Options.Roles` automatically when config changes apply.
+- `internal/node.LORHandoff` monitors a local LOR replica and calls `Driver.TransferLeadership` to move leadership to the highest-`Match` SER voter (tie-break lowest node ID), retrying until leadership leaves the LOR.
 - `internal/transport.TCPTransport` implements `node.Transport` over TCP using length-prefixed, CRC32C-checked protobuf frames, bounded per-peer outbound queues with exponential reconnect backoff, and `PeerReporter` notifications (`ReportUnreachable` / `ReportSnapshot`) so transient peer failures do not stop the Ready loop.
 
 The remaining library and integration gaps include:
@@ -184,6 +186,7 @@ The latest role and node-driver coverage includes:
 
 - `raft/replica_role_test.go`: LOR voters, LOR and SER leader proposal behavior, and configuration-change proposals.
 - `internal/node/driver_test.go`: local LOR write rejection, persist-before-send ordering, conflicting suffix replacement, Ready serialization, SER-only application, snapshot rejection, and a live single-node proposal.
+- `internal/node/roles_handoff_test.go`: `RoleMap` and `ConfChange`/`ConfChangeV2` role encoding, learner exclusion, SER candidate selection/tie-breaking, and a live 3-node (`1 LOR + 2 SER`) LOR→SER leadership transfer test.
 - `internal/storage/rocksdb_test.go`: RocksDB initialization, CRUD, atomic `WriteBatch`, reopen persistence, `ApplyBatch`/`AppliedIndex` crash-recovery idempotency, checkpoint creation/restoration, and resource cleanup.
 - `internal/transport/codec_test.go` and `internal/transport/tcp_test.go`: Raft frame serialization/deserialization, size/corruption checks, unreachable-peer isolation, peer restart reconnection, and a live 3-node (`2 SER + 1 LOR`) `Driver` + `WAL` + `TCPTransport` cluster with follower crash/restart catch-up.
 

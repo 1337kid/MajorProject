@@ -89,6 +89,7 @@ type raftNode interface {
 type Options struct {
 	Node       raftNode
 	Role       raft.ReplicaRole
+	Roles      *RoleMap
 	Log        DurableLog
 	Transport  Transport
 	Applier    Applier
@@ -101,6 +102,7 @@ type Options struct {
 type Driver struct {
 	node       raftNode
 	role       raft.ReplicaRole
+	roles      *RoleMap
 	log        DurableLog
 	transport  Transport
 	applier    Applier
@@ -140,6 +142,7 @@ func New(opt Options) *Driver {
 	return &Driver{
 		node:       opt.Node,
 		role:       opt.Role,
+		roles:      opt.Roles,
 		log:        opt.Log,
 		transport:  opt.Transport,
 		applier:    opt.Applier,
@@ -150,6 +153,11 @@ func New(opt Options) *Driver {
 		tickc:      make(chan chan struct{}),
 		stopc:      make(chan struct{}),
 	}
+}
+
+// Role returns the local ALO-Consensus replica role for this node.
+func (d *Driver) Role() raft.ReplicaRole {
+	return d.role
 }
 
 // Status returns a snapshot of the local Raft state.
@@ -383,6 +391,11 @@ func (d *Driver) walk(entries []*pb.Entry) error {
 				return err
 			}
 			confState := d.node.ApplyConfChange(&cc)
+			if d.roles != nil {
+				if err := ApplyConfChangeToRoles(d.roles, &cc); err != nil {
+					return err
+				}
+			}
 			d.mu.Lock()
 			d.confState = proto.Clone(confState).(*pb.ConfState)
 			d.mu.Unlock()
@@ -392,6 +405,11 @@ func (d *Driver) walk(entries []*pb.Entry) error {
 				return err
 			}
 			confState := d.node.ApplyConfChange(&cc)
+			if d.roles != nil {
+				if err := ApplyConfChangeV2ToRoles(d.roles, &cc); err != nil {
+					return err
+				}
+			}
 			d.mu.Lock()
 			d.confState = proto.Clone(confState).(*pb.ConfState)
 			d.mu.Unlock()
