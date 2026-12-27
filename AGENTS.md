@@ -28,6 +28,7 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | `go.mod`                                             | `replace go.etcd.io/raft/v3 => ./raft`. Application code imports `go.etcd.io/raft/v3`; edits belong in `./raft`.                                        |
 | `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both.             |
 | `internal/node/`                                     | Single-node Ready/Advance driver, file-backed Raft WAL/storage, and in-memory consensus-log test support. Transport and RocksDB are supplied through interfaces. |
+| `internal/protocol/`                                 | Shared JSON Raft command format (`NORMAL_OP`, `SPLIT_OP`, `CONFIG_CHANGE`, `NOOP`) and HTTP/JSON client API types/routes.                              |
 | `internal/storage/`                                  | RocksDB storage abstraction for SERs: CRUD, atomic `WriteBatch`, `applied_index` and snapshot metadata, and checkpoint creation/restoration.            |
 | `internal/transport/`                                | Framed TCP transport for Raft messages: CRC32C-checked protobuf wire codec, inbound listener, and per-peer reconnecting outbound senders.               |
 | `internal/cluster_demo/`                             | Five-node localhost TCP ALO lifecycle example (three SERs and two LORs), using temporary file-backed WALs and an in-memory demo applier.                |
@@ -120,10 +121,17 @@ Do not fill these in by coding as if they were specified. Name the gap, list alt
 
 - Production WAL lifecycle: segmentation, physical compaction, and multi-process ownership. The current record framing, checksum, sync, and tail-recovery behavior is documented in `summary.md`.
 - Exact AppendEntries and RequestVote payloads beyond what etcd raft already defines, and how SER/LOR membership is stored in conf change.
-- SER promotion and leadership transfer after an LOR wins an election, including how that SER reconstructs RocksDB state.
+- SER promotion and leadership transfer after an LOR wins an election, including how that SER reconstructs RocksDB state. **Team decision:** while an LOR is leader it continues rejecting normal writes; select the SER voter with the highest matched log index (tie-break by lowest node ID) and call `Driver.TransferLeadership`, retrying until leadership moves to a SER.
 - Full crash protocol tying consensus WAL, `last_applied`, snapshots, and RocksDB files.
 - Snapshot metadata, boundary term and index, atomic install, WAL truncation, and interrupted install.
 - How the Shard Map is replicated and how split ownership becomes atomic.
+
+## Team-decided conventions
+
+- **Log entry format:** JSON payload defined in `internal/protocol` (`entry_type`, `op_type`, `key`, `value`, `client_id`, `sequence_num`, `split_key`; `[]byte` fields base64-encoded for binary safety).
+- **Client API:** HTTP/JSON (`PUT /kv/{key}`, `GET /kv/{key}`, `DELETE /kv/{key}`, `GET /status`) using Go stdlib `net/http` and the shared types in `internal/protocol`.
+- **Node startup flags:** `--id`, `--role` (`ser`|`lor`), `--raft-addr`, `--http-addr`, `--data-dir`, `--peers` (`id=addr,...`).
+- **LOR→SER handoff:** immediate leadership transfer via `Driver.TransferLeadership` to the SER voter with the highest matched log index (tie-break lowest node ID).
 
 Inspect the code before proposing a new module. Do not duplicate etcd raft’s log, quorum, or conf-change machinery in the application if the library already provides it. Extend `raft/` when the behavior is consensus safety; keep WAL files, networking, routing, and RocksDB in the database.
 
