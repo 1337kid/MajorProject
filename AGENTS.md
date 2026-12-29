@@ -32,7 +32,8 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | `internal/storage/`                                  | RocksDB storage abstraction for SERs: CRUD, atomic `WriteBatch`, `applied_index` and snapshot metadata, and checkpoint creation/restoration.            |
 | `internal/transport/`                                | Framed TCP transport for Raft messages: CRC32C-checked protobuf wire codec, inbound listener, and per-peer reconnecting outbound senders.               |
 | `internal/cluster_demo/`                             | Five-node localhost TCP ALO lifecycle example (three SERs and two LORs), using temporary file-backed WALs and an in-memory demo applier.                |
-| `cmd/server`, `cmd/client`                           | Stubs. The database server, durable consensus WAL, and router are not wired yet.                                                                        |
+| `internal/server/`                                   | Single-shard HTTP/JSON server wiring Raft, TCP transport, WAL, SER RocksDB application, and ReadIndex-backed reads.                                    |
+| `cmd/server`, `cmd/client`                           | Runnable server and HTTP/JSON CLI; server membership is provided through startup flags.                                                                 |
 | `Dockerfile`, `Dockerfile.dev`, `docker-compose.yml` | Run Go commands via `docker compose exec dev`. Images use Debian `librocksdb` 9.10 with grocksdb v1.9.8.                                                |
 | `summary.md`                                         | SRS/SDD summary. Read the relevant section before implementing a component.                                                                             |
 
@@ -61,6 +62,7 @@ The current fork has the following local implementation:
 - `internal/node.Driver` rejects normal writes locally for a LOR with `ErrLORCannotAcceptWrites`, so no write is proposed to Raft.
 - The Ready/Advance driver persists HardState and log entries, calls `Sync` only when `Ready.MustSync` is true, sends persisted messages, applies committed normal entries on SERs only, and calls `Advance` only after the current Ready succeeds.
 - The driver tracks `RaftProcessedIndex` separately from `StateAppliedIndex`. A LOR advances the former for committed entries it skipped and does not advance the latter.
+- On restart, Raft replays committed entries from the persisted snapshot boundary to reconstruct membership. SERs use RocksDB's persisted applied index to skip state-machine entries already applied; committed configuration changes are still replayed into Raft.
 - Snapshot handling is lifecycle-integrated through optional `SnapshotStorage` and `SnapshotInstaller` implementations. A non-empty `Ready.Snapshot` is persisted through `SnapshotStorage` and installed through `SnapshotInstaller` before `Advance`; without an installer, `ErrSnapshotUnsupported` leaves the Ready unadvanced.
 - ReadIndex confirmations are delivered from `Ready.ReadStates` through `ReadStateHandler`; volatile soft-state and status updates are available through `LifecycleObserver`.
 - The driver exposes leadership transfer, forget-leader, ReadIndex, peer unreachable, and snapshot-report operations through its public lifecycle methods.
@@ -70,13 +72,16 @@ The current fork has the following local implementation:
 - `internal/node.RoleMap` tracks member replica roles (`SER`/`LOR`) via JSON `ConfChangeRoleContext` in `pb.ConfChange.Context` / `ConfChangeV2.Context`, keeping LORs as normal voters (`ConfChangeAddNode`) and ignoring learners. `Driver.walk` updates `Options.Roles` automatically when config changes apply.
 - `internal/node.LORHandoff` monitors a local LOR replica and calls `Driver.TransferLeadership` to move leadership to the highest-`Match` SER voter (tie-break lowest node ID), retrying until leadership leaves the LOR.
 - `internal/transport.TCPTransport` implements `node.Transport` over TCP using length-prefixed, CRC32C-checked protobuf frames, bounded per-peer outbound queues with exponential reconnect backoff, and `PeerReporter` notifications (`ReportUnreachable` / `ReportSnapshot`) so transient peer failures do not stop the Ready loop.
+- `internal/server.Run` wires one single-shard Raft replica to the durable WAL and TCP transport. SERs use RocksDB and serve writes only as leader; GET uses ReadIndex and waits for local application. LORs persist consensus state, reject reads and writes, and transfer leadership to an up-to-date SER.
+- `cmd/server` accepts `--id`, `--role`, `--raft-addr`, `--http-addr`, `--data-dir`, `--peers`, and optional `--peer-roles`. `cmd/client` supports HTTP/JSON PUT, GET, DELETE, and status requests.
 
 The remaining library and integration gaps include:
 
-- A replica role (SER vs LOR) distinct from voter vs learner, carried in configuration and visible to the node.
-- Both roles remain voters for election and commit quorums.
-- The write-serving leader must be a SER. An LOR that wins an election must not accept normal client proposals. Promotion or leadership transfer to an up-to-date SER is required before write service resumes. The exact protocol is not fully specified; do not invent it silently (see below).
-- Application of committed entries to RocksDB stays in the database process, not inside `raft/`. The library already surfaces committed entries for the caller to apply. SERs apply them; LORs advance consensus state and keep the WAL, and skip RocksDB.
+- Production server lifecycle and operational hardening, including supervision and graceful recovery tests across process crashes.
+- Snapshot creation, transfer, and installation are not yet wired into the production server.
+- Client routing is direct-to-node only; there is no shard router or replicated Shard Map.
+- Durable duplicate-client-request tracking across retries and restarts is not yet integrated into the server state machine.
+- Membership changes and shard split/rebalancing are not wired into the running server.
 
 Keep upstream tests passing unless a change intentionally alters protocol behavior. Add tests for the new role, quorum membership, and the SER leadership constraint. Upstream datadriven tests under `raft/testdata/` and `raft/rafttest/` are part of the safety net; update them when outputs change for a real reason, and say why in the commit or PR.
 
@@ -132,7 +137,7 @@ Do not fill these in by coding as if they were specified. Name the gap, list alt
 
 - **Log entry format:** JSON payload defined in `internal/protocol` (`entry_type`, `op_type`, `key`, `value`, `client_id`, `sequence_num`, `split_key`; `[]byte` fields base64-encoded for binary safety).
 - **Client API:** HTTP/JSON (`PUT /kv/{key}`, `GET /kv/{key}`, `DELETE /kv/{key}`, `GET /status`) using Go stdlib `net/http` and the shared types in `internal/protocol`.
-- **Node startup flags:** `--id`, `--role` (`ser`|`lor`), `--raft-addr`, `--http-addr`, `--data-dir`, `--peers` (`id=addr,...`).
+- **Node startup flags:** `--id`, `--role` (`ser`|`lor`), `--raft-addr`, `--http-addr`, `--data-dir`, `--peers` (`id=addr,...`), and optional `--peer-roles` (`id=ser|lor,...`).
 - **LOR→SER handoff:** immediate leadership transfer via `Driver.TransferLeadership` to the SER voter with the highest matched log index (tie-break lowest node ID).
 
 Inspect the code before proposing a new module. Do not duplicate etcd raft’s log, quorum, or conf-change machinery in the application if the library already provides it. Extend `raft/` when the behavior is consensus safety; keep WAL files, networking, routing, and RocksDB in the database.
@@ -150,14 +155,13 @@ Suggested build order, unless the user directs otherwise:
 
 1. Production WAL lifecycle decisions such as segmentation and physical compaction, plus durable integration in a running server (both roles).
 2. SER/LOR role in the raft fork, with tests that LORs vote and that an LOR is not the write-serving leader. The local role is implemented and tested; membership replication and transfer remain.
-3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. The Ready/Advance driver, file-backed Raft storage, RocksDB storage abstraction, and TCP transport are implemented and tested; wiring them together into `cmd/server` remains.
-4. Linearizable GET on the SER leader.
-5. Restart and follower catch-up, then snapshots.
-6. Multi-shard routing and Shard Map.
-7. Membership change, split, rebalancing.
-8. Benchmarks versus a symmetric all-SER configuration.
+3. Single-shard node: propose, replicate, commit; SER applies to RocksDB; LOR does not. The Ready/Advance driver, file-backed Raft storage, RocksDB storage abstraction, TCP transport, and initial server wiring are implemented.
+4. Production-grade restart, crash recovery, and snapshot lifecycle.
+5. Multi-shard routing and Shard Map.
+6. Membership change, split, rebalancing.
+7. Benchmarks versus a symmetric all-SER configuration.
 
-Client interface may be CLI, gRPC, or HTTP. None is mandated. Pick one, document it, and keep placement hidden from normal clients.
+The client interface is HTTP/JSON, with a CLI in `cmd/client`. The current client does not perform routing or automatic leader retries.
 
 Linux is the primary environment. The Docker image is the reliable way to build with RocksDB. Windows and macOS are in scope only as far as the existing toolchain allows; do not block core work on them.
 

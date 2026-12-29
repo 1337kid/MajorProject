@@ -124,6 +124,37 @@ func TestSERAppliesNormalEntriesInOrder(t *testing.T) {
 	require.Equal(t, uint64(3), d.StateAppliedIndex())
 }
 
+func TestReplayRebuildsConfigurationWithoutReapplyingStoredEntries(t *testing.T) {
+	events := newEventLog()
+	node := newFakeNode(events)
+	d := New(Options{
+		Node:                      node,
+		Role:                      raft.ReplicaRoleSER,
+		Log:                       &recordingLog{memLog: newMemLog(), events: events},
+		Transport:                 &recordingTransport{events: events},
+		Applier:                   &recordingApplier{events: events},
+		InitialAppliedIndex:       3,
+		InitialRaftProcessedIndex: 0,
+	})
+	confChange, err := proto.Marshal(&pb.ConfChange{
+		Type:   pb.ConfChangeAddNode.Enum(),
+		NodeId: new(uint64(2)),
+	})
+	require.NoError(t, err)
+
+	err = d.process(raft.Ready{CommittedEntries: []*pb.Entry{
+		{Index: new(uint64(1)), Term: new(uint64(1)), Type: pb.EntryNormal.Enum(), Data: []byte("already-applied")},
+		{Index: new(uint64(2)), Term: new(uint64(1)), Type: pb.EntryConfChange.Enum(), Data: confChange},
+		{Index: new(uint64(3)), Term: new(uint64(1)), Type: pb.EntryNormal.Enum()},
+		{Index: new(uint64(4)), Term: new(uint64(1)), Type: pb.EntryNormal.Enum(), Data: []byte("new-entry")},
+	}})
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"conf", "apply:new-entry", "advance"}, events.snapshot())
+	require.Equal(t, uint64(4), d.RaftProcessedIndex())
+	require.Equal(t, uint64(4), d.StateAppliedIndex())
+}
+
 func TestLORSkipsNormalEntriesAndStillProcesses(t *testing.T) {
 	events := newEventLog()
 	d := testDriver(t, events, raft.ReplicaRoleLOR)

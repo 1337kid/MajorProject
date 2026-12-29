@@ -26,6 +26,12 @@ type KVResponse struct {
 	Found bool   `json:"found"`
 }
 
+// MutationResponse is returned after a committed PUT or DELETE is applied.
+type MutationResponse struct {
+	Success      bool   `json:"success"`
+	AppliedIndex uint64 `json:"applied_index"`
+}
+
 // ErrorResponse is returned on HTTP 4xx/5xx responses.
 // LeaderID is populated when a follower or LOR rejects a request and knows the
 // current leader so clients/routers can redirect.

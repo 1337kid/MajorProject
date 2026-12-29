@@ -67,11 +67,9 @@ The system consists of four major architectural layers.
 
 ### 3.1 Client and Request Interface
 
-Users interact with the database through:
-
-- Command-line clients.
-- REST or gRPC APIs.
-- Application-level clients.
+Users interact with the database through a command-line client or an
+application using the HTTP/JSON API. HTTP/JSON is the client protocol; protobuf
+is used only for internal Raft message transport.
 
 The supported fundamental operations are:
 

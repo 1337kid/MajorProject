@@ -43,6 +43,12 @@ type Applier interface {
 	Apply(entries []*pb.Entry) error
 }
 
+// AppliedIndexAdvancer advances durable state-machine metadata for entries,
+// such as committed configuration changes, that do not mutate key-value data.
+type AppliedIndexAdvancer interface {
+	AdvanceAppliedIndex(index uint64) error
+}
+
 // SnapshotInstaller applies a persisted snapshot to the local state machine.
 // SnapshotStorage, when implemented by the DurableLog, persists the snapshot
 // before this installer reconstructs the state machine.
@@ -87,15 +93,17 @@ type raftNode interface {
 // Options configures a Driver. Role is kept here; it is not read back from
 // the Raft status API.
 type Options struct {
-	Node       raftNode
-	Role       raft.ReplicaRole
-	Roles      *RoleMap
-	Log        DurableLog
-	Transport  Transport
-	Applier    Applier
-	Snapshots  SnapshotInstaller
-	ReadStates ReadStateHandler
-	Observer   LifecycleObserver
+	Node                      raftNode
+	Role                      raft.ReplicaRole
+	Roles                     *RoleMap
+	Log                       DurableLog
+	Transport                 Transport
+	Applier                   Applier
+	Snapshots                 SnapshotInstaller
+	ReadStates                ReadStateHandler
+	Observer                  LifecycleObserver
+	InitialRaftProcessedIndex uint64
+	InitialAppliedIndex       uint64
 }
 
 // Driver is the Ready/Advance loop for one local replica.
@@ -140,18 +148,20 @@ func New(opt Options) *Driver {
 		panic("node: nil transport")
 	}
 	return &Driver{
-		node:       opt.Node,
-		role:       opt.Role,
-		roles:      opt.Roles,
-		log:        opt.Log,
-		transport:  opt.Transport,
-		applier:    opt.Applier,
-		snapshots:  opt.Snapshots,
-		readStates: opt.ReadStates,
-		observer:   opt.Observer,
-		stepc:      make(chan stepReq),
-		tickc:      make(chan chan struct{}),
-		stopc:      make(chan struct{}),
+		node:          opt.Node,
+		role:          opt.Role,
+		roles:         opt.Roles,
+		log:           opt.Log,
+		transport:     opt.Transport,
+		applier:       opt.Applier,
+		snapshots:     opt.Snapshots,
+		readStates:    opt.ReadStates,
+		observer:      opt.Observer,
+		raftProcessed: opt.InitialRaftProcessedIndex,
+		stateApplied:  opt.InitialAppliedIndex,
+		stepc:         make(chan stepReq),
+		tickc:         make(chan chan struct{}),
+		stopc:         make(chan struct{}),
 	}
 }
 
@@ -396,6 +406,9 @@ func (d *Driver) walk(entries []*pb.Entry) error {
 					return err
 				}
 			}
+			if err := d.advanceAppliedIndex(e.GetIndex()); err != nil {
+				return err
+			}
 			d.mu.Lock()
 			d.confState = proto.Clone(confState).(*pb.ConfState)
 			d.mu.Unlock()
@@ -410,25 +423,34 @@ func (d *Driver) walk(entries []*pb.Entry) error {
 					return err
 				}
 			}
+			if err := d.advanceAppliedIndex(e.GetIndex()); err != nil {
+				return err
+			}
 			d.mu.Lock()
 			d.confState = proto.Clone(confState).(*pb.ConfState)
 			d.mu.Unlock()
 		default:
-			if e.GetData() == nil {
-				break
-			}
 			if d.role == raft.ReplicaRoleSER {
 				if d.applier == nil {
 					return errors.New("node: nil applier for SER")
 				}
-				if err := d.applier.Apply([]*pb.Entry{e}); err != nil {
-					return err
+				if e.GetIndex() <= d.StateAppliedIndex() {
+					break
 				}
-				d.mu.Lock()
-				if e.GetIndex() > d.stateApplied {
-					d.stateApplied = e.GetIndex()
+				if len(e.GetData()) == 0 {
+					if err := d.advanceAppliedIndex(e.GetIndex()); err != nil {
+						return err
+					}
+				} else {
+					if err := d.applier.Apply([]*pb.Entry{e}); err != nil {
+						return err
+					}
+					d.mu.Lock()
+					if e.GetIndex() > d.stateApplied {
+						d.stateApplied = e.GetIndex()
+					}
+					d.mu.Unlock()
 				}
-				d.mu.Unlock()
 			}
 		}
 		d.mu.Lock()
@@ -437,5 +459,28 @@ func (d *Driver) walk(entries []*pb.Entry) error {
 		}
 		d.mu.Unlock()
 	}
+	return nil
+}
+
+func (d *Driver) advanceAppliedIndex(index uint64) error {
+	if d.role != raft.ReplicaRoleSER {
+		return nil
+	}
+	if index <= d.StateAppliedIndex() {
+		return nil
+	}
+	if d.applier == nil {
+		return errors.New("node: nil applier for SER")
+	}
+	if advancer, ok := d.applier.(AppliedIndexAdvancer); ok {
+		if err := advancer.AdvanceAppliedIndex(index); err != nil {
+			return err
+		}
+	}
+	d.mu.Lock()
+	if index > d.stateApplied {
+		d.stateApplied = index
+	}
+	d.mu.Unlock()
 	return nil
 }
