@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,18 @@ import (
 
 const maxRequestBodyBytes = 1 << 20
 
+var (
+	errNotLeader     = errors.New("server: node is no longer the SER leader")
+	errStaleSequence = errors.New("server: stale client sequence number")
+)
+
+// ReadyInfo reports the actual bound Raft and HTTP listener addresses once
+// the server sockets are open.
+type ReadyInfo struct {
+	HTTPAddr string
+	RaftAddr string
+}
+
 // Config contains the local node's settings for one Raft group.
 type Config struct {
 	ID        uint64
@@ -32,6 +46,7 @@ type Config struct {
 	DataDir   string
 	Peers     map[uint64]string
 	PeerRoles map[uint64]raft.ReplicaRole
+	OnReady   func(ReadyInfo)
 }
 
 // Run starts one Raft replica and its HTTP/JSON API until ctx is canceled.
@@ -180,6 +195,7 @@ func Run(ctx context.Context, cfg Config) error {
 		Transport:                 tcp,
 		Applier:                   nodeApplier,
 		ReadStates:                api,
+		Observer:                  api,
 		InitialRaftProcessedIndex: snapshotIndex,
 		InitialAppliedIndex:       applied,
 	})
@@ -191,6 +207,13 @@ func Run(ctx context.Context, cfg Config) error {
 		raftNode.Stop()
 		return err
 	}
+
+	httpLn, err := net.Listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		raftNode.Stop()
+		return fmt.Errorf("server: listen HTTP on %q: %w", cfg.HTTPAddr, err)
+	}
+	defer func() { _ = httpLn.Close() }()
 
 	driverCtx, stopDriver := context.WithCancel(ctx)
 	defer stopDriver()
@@ -241,8 +264,14 @@ func Run(ctx context.Context, cfg Config) error {
 	httpErr := make(chan error, 1)
 	go func() {
 		fmt.Printf("node %d (%s): HTTP listening on %s; Raft listening on %s\n",
-			cfg.ID, roleName(cfg.Role), cfg.HTTPAddr, tcp.Addr())
-		httpErr <- httpServer.ListenAndServe()
+			cfg.ID, roleName(cfg.Role), httpLn.Addr(), tcp.Addr())
+		if cfg.OnReady != nil {
+			cfg.OnReady(ReadyInfo{
+				HTTPAddr: httpLn.Addr().String(),
+				RaftAddr: tcp.Addr().String(),
+			})
+		}
+		httpErr <- httpServer.Serve(httpLn)
 	}()
 
 	var runErr error
@@ -289,27 +318,47 @@ type appliedResult struct {
 	err   error
 }
 
+type readResultMsg struct {
+	state    raft.ReadState
+	err      error
+	leaderID uint64
+}
+
 type api struct {
-	id       uint64
-	role     raft.ReplicaRole
-	driver   *node.Driver
-	store    storage.Storage
-	nextSeq  atomic.Uint64
-	nextRead atomic.Uint64
+	id           uint64
+	role         raft.ReplicaRole
+	driver       *node.Driver
+	store        storage.Storage
+	anonClientID uint64
+	nextSeq      atomic.Uint64
+	nextRead     atomic.Uint64
 
 	mu       sync.Mutex
 	pending  map[requestKey]chan appliedResult
-	readWait map[string]chan raft.ReadState
+	readWait map[string]chan readResultMsg
+	applyCh  chan struct{}
 }
 
 func newAPI(id uint64, role raft.ReplicaRole, store storage.Storage) *api {
 	return &api{
-		id:       id,
-		role:     role,
-		store:    store,
-		pending:  make(map[requestKey]chan appliedResult),
-		readWait: make(map[string]chan raft.ReadState),
+		id:           id,
+		role:         role,
+		store:        store,
+		anonClientID: newAnonClientID(),
+		pending:      make(map[requestKey]chan appliedResult),
+		readWait:     make(map[string]chan readResultMsg),
+		applyCh:      make(chan struct{}),
 	}
+}
+
+func newAnonClientID() uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		if id := binary.BigEndian.Uint64(b[:]); id != 0 {
+			return id
+		}
+	}
+	return uint64(time.Now().UnixNano()) | (1 << 63)
 }
 
 func (a *api) Register(mux *http.ServeMux) {
@@ -326,6 +375,10 @@ func (a *api) put(w http.ResponseWriter, r *http.Request) {
 	var request protocol.PutRequest
 	if err := decodeJSONBody(w, r, &request); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error(), 0)
+		return
+	}
+	if (request.ClientID == 0) != (request.SequenceNum == 0) {
+		writeError(w, http.StatusBadRequest, "client_id and sequence_num must both be set or both be omitted", 0)
 		return
 	}
 	key := requestKey{clientID: request.ClientID, sequence: request.SequenceNum}
@@ -345,6 +398,10 @@ func (a *api) delete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if (request.ClientID == 0) != (request.SequenceNum == 0) {
+		writeError(w, http.StatusBadRequest, "client_id and sequence_num must both be set or both be omitted", 0)
+		return
+	}
 	key := requestKey{clientID: request.ClientID, sequence: request.SequenceNum}
 	a.assignRequestID(&key)
 	command := protocol.NewDeleteCommand([]byte(r.PathValue("key")), key.clientID, key.sequence)
@@ -360,7 +417,7 @@ func (a *api) get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	readID := fmt.Sprintf("http-read-%d", a.nextRead.Add(1))
-	readResult := make(chan raft.ReadState, 1)
+	readResult := make(chan readResultMsg, 1)
 	a.mu.Lock()
 	a.readWait[readID] = readResult
 	a.mu.Unlock()
@@ -374,15 +431,32 @@ func (a *api) get(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, err.Error(), a.driver.Status().Lead)
 		return
 	}
-	var state raft.ReadState
+	var res readResultMsg
 	select {
-	case state = <-readResult:
+	case res = <-readResult:
 	case <-r.Context().Done():
 		writeError(w, http.StatusGatewayTimeout, "read-index request timed out", a.driver.Status().Lead)
 		return
 	}
-	if err := a.waitApplied(r.Context(), state.Index); err != nil {
+	if res.err != nil {
+		if errors.Is(res.err, errNotLeader) {
+			writeError(w, http.StatusConflict, res.err.Error(), res.leaderID)
+			return
+		}
+		writeError(w, http.StatusServiceUnavailable, res.err.Error(), res.leaderID)
+		return
+	}
+	if err := a.waitApplied(r.Context(), res.state.Index); err != nil {
+		if errors.Is(err, errNotLeader) {
+			writeError(w, http.StatusConflict, err.Error(), a.driver.Status().Lead)
+			return
+		}
 		writeError(w, http.StatusGatewayTimeout, err.Error(), a.driver.Status().Lead)
+		return
+	}
+	// Confirm this node is still the active SER leader after waiting for
+	// applied_index >= read_index before querying RocksDB.
+	if !a.requireLeader(w) {
 		return
 	}
 
@@ -437,9 +511,7 @@ func (a *api) requireLeader(w http.ResponseWriter) bool {
 
 func (a *api) assignRequestID(key *requestKey) {
 	if key.clientID == 0 {
-		key.clientID = a.id
-	}
-	if key.sequence == 0 {
+		key.clientID = a.anonClientID
 		key.sequence = a.nextSeq.Add(1)
 	}
 }
@@ -457,6 +529,29 @@ func (a *api) proposeAndWait(w http.ResponseWriter, r *http.Request, command pro
 		writeError(w, http.StatusConflict, "client request is already in progress", 0)
 		return
 	}
+	if a.store != nil {
+		session, found, err := a.store.ClientSession(key.clientID)
+		if err != nil {
+			a.mu.Unlock()
+			writeError(w, http.StatusInternalServerError, err.Error(), 0)
+			return
+		}
+		if found {
+			if key.sequence == session.LastSeq {
+				a.mu.Unlock()
+				writeJSON(w, http.StatusOK, protocol.MutationResponse{
+					AppliedIndex: session.AppliedIndex,
+					Success:      true,
+				})
+				return
+			}
+			if key.sequence < session.LastSeq {
+				a.mu.Unlock()
+				writeError(w, http.StatusConflict, errStaleSequence.Error(), 0)
+				return
+			}
+		}
+	}
 	a.pending[key] = result
 	a.mu.Unlock()
 	defer func() {
@@ -472,6 +567,10 @@ func (a *api) proposeAndWait(w http.ResponseWriter, r *http.Request, command pro
 	select {
 	case applied := <-result:
 		if applied.err != nil {
+			if errors.Is(applied.err, errStaleSequence) {
+				writeError(w, http.StatusConflict, applied.err.Error(), 0)
+				return
+			}
 			writeError(w, http.StatusInternalServerError, applied.err.Error(), 0)
 			return
 		}
@@ -485,16 +584,26 @@ func (a *api) proposeAndWait(w http.ResponseWriter, r *http.Request, command pro
 }
 
 func (a *api) waitApplied(ctx context.Context, index uint64) error {
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
-	for a.driver.StateAppliedIndex() < index {
+	for {
+		if a.driver.StateAppliedIndex() >= index {
+			return nil
+		}
+		status := a.driver.Status()
+		if status.RaftState != raft.StateLeader || status.ID != a.id {
+			return errNotLeader
+		}
+		a.mu.Lock()
+		ch := a.applyCh
+		a.mu.Unlock()
+		if a.driver.StateAppliedIndex() >= index {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
+		case <-ch:
 		}
 	}
-	return nil
 }
 
 func (a *api) HandleReadStates(states []raft.ReadState) {
@@ -504,23 +613,54 @@ func (a *api) HandleReadStates(states []raft.ReadState) {
 		channel := a.readWait[string(state.RequestCtx)]
 		if channel != nil {
 			select {
-			case channel <- state:
+			case channel <- readResultMsg{state: state}:
 			default:
 			}
 		}
 	}
 }
 
-func (a *api) applied(command protocol.Command, index uint64) {
+func (a *api) ObserveSoftState(state *raft.SoftState) {
+	if state == nil || state.RaftState == raft.StateLeader {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, ch := range a.readWait {
+		select {
+		case ch <- readResultMsg{err: errNotLeader, leaderID: state.Lead}:
+		default:
+		}
+	}
+	close(a.applyCh)
+	a.applyCh = make(chan struct{})
+}
+
+func (a *api) ObserveStatus(_ raft.Status) {
+	a.mu.Lock()
+	close(a.applyCh)
+	a.applyCh = make(chan struct{})
+	a.mu.Unlock()
+}
+
+func (a *api) applied(command protocol.Command, index uint64, session storage.ClientSession, status storage.ClientSessionStatus) {
 	if command.ClientID == 0 || command.SequenceNum == 0 {
 		return
+	}
+	res := appliedResult{index: index}
+	switch status {
+	case storage.SessionDuplicate:
+		res.index = session.AppliedIndex
+	case storage.SessionStale:
+		res.index = 0
+		res.err = errStaleSequence
 	}
 	a.mu.Lock()
 	channel := a.pending[requestKey{clientID: command.ClientID, sequence: command.SequenceNum}]
 	a.mu.Unlock()
 	if channel != nil {
 		select {
-		case channel <- appliedResult{index: index}:
+		case channel <- res:
 		default:
 		}
 	}
@@ -532,6 +672,12 @@ func (a *api) failPending(err error) {
 	for _, channel := range a.pending {
 		select {
 		case channel <- appliedResult{err: err}:
+		default:
+		}
+	}
+	for _, channel := range a.readWait {
+		select {
+		case channel <- readResultMsg{err: err}:
 		default:
 		}
 	}
@@ -567,10 +713,16 @@ func (a *stateMachineApplier) Apply(entries []*pb.Entry) error {
 					return fmt.Errorf("server: unsupported operation %q", command.OpType)
 				}
 			}
-			if err := a.store.ApplyBatch(operations, entry.GetIndex()); err != nil {
+			session, status, err := a.store.ApplyBatchWithSession(
+				operations,
+				entry.GetIndex(),
+				command.ClientID,
+				command.SequenceNum,
+			)
+			if err != nil {
 				return err
 			}
-			a.api.applied(command, entry.GetIndex())
+			a.api.applied(command, entry.GetIndex(), session, status)
 			continue
 		}
 		if err := a.AdvanceAppliedIndex(entry.GetIndex()); err != nil {
@@ -621,3 +773,4 @@ func roleName(role raft.ReplicaRole) string {
 var _ node.Applier = (*stateMachineApplier)(nil)
 var _ node.AppliedIndexAdvancer = (*stateMachineApplier)(nil)
 var _ node.ReadStateHandler = (*api)(nil)
+var _ node.LifecycleObserver = (*api)(nil)

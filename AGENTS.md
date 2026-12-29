@@ -29,7 +29,7 @@ Module: `github.com/1337kid/MajorProject` (Go 1.26).
 | `raft/`                                              | Vendored **etcd raft v3** (`go.etcd.io/raft/v3` v3.7.0). Core algorithm only: no network transport and no disk I/O. Callers implement both.             |
 | `internal/node/`                                     | Single-node Ready/Advance driver, file-backed Raft WAL/storage, and in-memory consensus-log test support. Transport and RocksDB are supplied through interfaces. |
 | `internal/protocol/`                                 | Shared JSON Raft command format (`NORMAL_OP`, `SPLIT_OP`, `CONFIG_CHANGE`, `NOOP`) and HTTP/JSON client API types/routes.                              |
-| `internal/storage/`                                  | RocksDB storage abstraction for SERs: CRUD, atomic `WriteBatch`, `applied_index` and snapshot metadata, and checkpoint creation/restoration.            |
+| `internal/storage/`                                  | RocksDB storage abstraction for SERs: CRUD, atomic `WriteBatch`, `applied_index`, `client_session` dedup, snapshot metadata, and checkpoints.            |
 | `internal/transport/`                                | Framed TCP transport for Raft messages: CRC32C-checked protobuf wire codec, inbound listener, and per-peer reconnecting outbound senders.               |
 | `internal/cluster_demo/`                             | Five-node localhost TCP ALO lifecycle example (three SERs and two LORs), using temporary file-backed WALs and an in-memory demo applier.                |
 | `internal/server/`                                   | Single-shard HTTP/JSON server wiring Raft, TCP transport, WAL, SER RocksDB application, and ReadIndex-backed reads.                                    |
@@ -72,7 +72,7 @@ The current fork has the following local implementation:
 - `internal/node.RoleMap` tracks member replica roles (`SER`/`LOR`) via JSON `ConfChangeRoleContext` in `pb.ConfChange.Context` / `ConfChangeV2.Context`, keeping LORs as normal voters (`ConfChangeAddNode`) and ignoring learners. `Driver.walk` updates `Options.Roles` automatically when config changes apply.
 - `internal/node.LORHandoff` monitors a local LOR replica and calls `Driver.TransferLeadership` to move leadership to the highest-`Match` SER voter (tie-break lowest node ID), retrying until leadership leaves the LOR.
 - `internal/transport.TCPTransport` implements `node.Transport` over TCP using length-prefixed, CRC32C-checked protobuf frames, bounded per-peer outbound queues with exponential reconnect backoff, and `PeerReporter` notifications (`ReportUnreachable` / `ReportSnapshot`) so transient peer failures do not stop the Ready loop.
-- `internal/server.Run` wires one single-shard Raft replica to the durable WAL and TCP transport. SERs use RocksDB and serve writes only as leader; GET uses ReadIndex and waits for local application. LORs persist consensus state, reject reads and writes, and transfer leadership to an up-to-date SER.
+- `internal/server.Run` wires one single-shard Raft replica to the durable WAL and TCP transport. SERs use RocksDB and serve writes only as leader, deduplicating `(client_id, sequence_num)` atomically via `RocksDBStorage.ApplyBatchWithSession` (idempotent `200 OK` on retry, `409` on stale/in-flight); GET uses `ReadIndex`, waits for `StateAppliedIndex >= ReadIndex`, re-verifies SER leadership before reading RocksDB, and fails fast on leadership loss. LORs persist consensus state, reject reads and writes, and transfer leadership to an up-to-date SER.
 - `cmd/server` accepts `--id`, `--role`, `--raft-addr`, `--http-addr`, `--data-dir`, `--peers`, and optional `--peer-roles`. `cmd/client` supports HTTP/JSON PUT, GET, DELETE, and status requests.
 
 The remaining library and integration gaps include:
@@ -80,7 +80,6 @@ The remaining library and integration gaps include:
 - Production server lifecycle and operational hardening, including supervision and graceful recovery tests across process crashes.
 - Snapshot creation, transfer, and installation are not yet wired into the production server.
 - Client routing is direct-to-node only; there is no shard router or replicated Shard Map.
-- Durable duplicate-client-request tracking across retries and restarts is not yet integrated into the server state machine.
 - Membership changes and shard split/rebalancing are not wired into the running server.
 
 Keep upstream tests passing unless a change intentionally alters protocol behavior. Add tests for the new role, quorum membership, and the SER leadership constraint. Upstream datadriven tests under `raft/testdata/` and `raft/rafttest/` are part of the safety net; update them when outputs change for a real reason, and say why in the commit or PR.
@@ -191,8 +190,9 @@ The latest role and node-driver coverage includes:
 - `raft/replica_role_test.go`: LOR voters, LOR and SER leader proposal behavior, and configuration-change proposals.
 - `internal/node/driver_test.go`: local LOR write rejection, persist-before-send ordering, conflicting suffix replacement, Ready serialization, SER-only application, snapshot rejection, and a live single-node proposal.
 - `internal/node/roles_handoff_test.go`: `RoleMap` and `ConfChange`/`ConfChangeV2` role encoding, learner exclusion, SER candidate selection/tie-breaking, and a live 3-node (`1 LOR + 2 SER`) LOR→SER leadership transfer test.
-- `internal/storage/rocksdb_test.go`: RocksDB initialization, CRUD, atomic `WriteBatch`, reopen persistence, `ApplyBatch`/`AppliedIndex` crash-recovery idempotency, checkpoint creation/restoration, and resource cleanup.
+- `internal/storage/rocksdb_test.go`: RocksDB initialization, CRUD, atomic `WriteBatch`, reopen persistence, `ApplyBatch`/`AppliedIndex` crash-recovery idempotency, `ClientSession` dedup persistence, checkpoint creation/restoration, and resource cleanup.
 - `internal/transport/codec_test.go` and `internal/transport/tcp_test.go`: Raft frame serialization/deserialization, size/corruption checks, unreachable-peer isolation, peer restart reconnection, and a live 3-node (`2 SER + 1 LOR`) `Driver` + `WAL` + `TCPTransport` cluster with follower crash/restart catch-up.
+- `internal/server/server_test.go`: multi-node (`2 SER + 1 LOR`) HTTP `PUT`/`GET`/`DELETE` with `(client_id, sequence_num)` retry idempotency, stale write rejection, leader-failover dedup persistence, LOR/follower read-write rejection (with no RocksDB on LORs), concurrent duplicate Raft entry dedup, leadership-loss fail-fast on `GET`, and `waitApplied` wakeup behavior.
 
 ## Working style
 

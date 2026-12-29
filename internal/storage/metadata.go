@@ -7,8 +7,9 @@ import (
 )
 
 var (
-	appliedIndexKey = []byte("applied_index")
-	snapshotMetaKey = []byte("snapshot_meta")
+	appliedIndexKey     = []byte("applied_index")
+	snapshotMetaKey     = []byte("snapshot_meta")
+	clientSessionPrefix = []byte("client_session/")
 )
 
 // AppliedIndex returns the highest Raft log index atomically persisted by
@@ -78,4 +79,41 @@ func (s *RocksDBStorage) writeSnapshotMetaLocked(meta SnapshotMetadata) error {
 		return fmt.Errorf("storage: write snapshot metadata: %w", err)
 	}
 	return nil
+}
+
+// ClientSession returns the persisted dedup session for clientID, if one exists.
+func (s *RocksDBStorage) ClientSession(clientID uint64) (ClientSession, bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return ClientSession{}, false, ErrClosed
+	}
+	if clientID == 0 {
+		return ClientSession{}, false, nil
+	}
+	return s.readClientSessionLocked(clientID)
+}
+
+func clientSessionKey(clientID uint64) []byte {
+	key := make([]byte, len(clientSessionPrefix)+8)
+	copy(key, clientSessionPrefix)
+	binary.BigEndian.PutUint64(key[len(clientSessionPrefix):], clientID)
+	return key
+}
+
+func (s *RocksDBStorage) readClientSessionLocked(clientID uint64) (ClientSession, bool, error) {
+	slice, err := s.db.GetCF(s.ro, s.cfMeta, clientSessionKey(clientID))
+	if err != nil {
+		return ClientSession{}, false, fmt.Errorf("storage: read client session: %w", err)
+	}
+	defer slice.Free()
+
+	if !slice.Exists() {
+		return ClientSession{}, false, nil
+	}
+	var session ClientSession
+	if err := json.Unmarshal(slice.Data(), &session); err != nil {
+		return ClientSession{}, false, fmt.Errorf("storage: decode client session: %w", err)
+	}
+	return session, true, nil
 }

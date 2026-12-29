@@ -29,6 +29,10 @@ var (
 	// index that is zero or not strictly greater than the current applied index.
 	ErrInvalidAppliedIndex = errors.New("storage: applied index must advance monotonically")
 
+	// ErrInvalidClientSession is returned when a client session lookup or
+	// update uses invalid parameters.
+	ErrInvalidClientSession = errors.New("storage: invalid client session")
+
 	// ErrInvalidPath is returned when a required filesystem path is empty or invalid.
 	ErrInvalidPath = errors.New("storage: invalid path")
 )
@@ -56,6 +60,28 @@ type SnapshotMetadata struct {
 	Term  uint64 `json:"term"`
 }
 
+// ClientSession records the highest applied sequence number and the Raft log
+// index at which it was executed for one client_id.
+type ClientSession struct {
+	LastSeq      uint64 `json:"last_seq"`
+	AppliedIndex uint64 `json:"applied_index"`
+}
+
+// ClientSessionStatus classifies a client request sequence number against the
+// persisted ClientSession state.
+type ClientSessionStatus uint8
+
+const (
+	// SessionNew indicates the operation is new (or untracked) and was applied.
+	SessionNew ClientSessionStatus = iota + 1
+	// SessionDuplicate indicates sequenceNum equals the client's last applied
+	// sequence number; the KV mutation was skipped.
+	SessionDuplicate
+	// SessionStale indicates sequenceNum is older than the client's last applied
+	// sequence number; the KV mutation was skipped.
+	SessionStale
+)
+
 // Storage is the RocksDB-agnostic persistence interface used by SER state
 // machines to maintain materialized key-value state and recovery metadata.
 type Storage interface {
@@ -64,7 +90,9 @@ type Storage interface {
 	Delete(key []byte) error
 	WriteBatch(ops []Operation) error
 	ApplyBatch(ops []Operation, appliedIndex uint64) error
+	ApplyBatchWithSession(ops []Operation, appliedIndex, clientID, sequenceNum uint64) (ClientSession, ClientSessionStatus, error)
 	AppliedIndex() (uint64, error)
+	ClientSession(clientID uint64) (ClientSession, bool, error)
 	SnapshotMeta() (SnapshotMetadata, error)
 	CreateCheckpoint(dir string, meta SnapshotMetadata) error
 	Close() error

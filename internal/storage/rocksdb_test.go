@@ -301,5 +301,88 @@ func TestErrorHandlingAndResourceCleanup(t *testing.T) {
 	require.ErrorIs(t, err, storage.ErrClosed)
 	_, err = db.SnapshotMeta()
 	require.ErrorIs(t, err, storage.ErrClosed)
+	_, _, err = db.ClientSession(1)
+	require.ErrorIs(t, err, storage.ErrClosed)
 	require.ErrorIs(t, db.CreateCheckpoint(filepath.Join(t.TempDir(), "cp"), storage.SnapshotMetadata{}), storage.ErrClosed)
+}
+
+func TestClientSessionDeduplicationAndPersistence(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dedup")
+	db, err := storage.Open(storage.Config{Dir: dir})
+	require.NoError(t, err)
+
+	// Zero client ID yields no session without error.
+	_, found, err := db.ClientSession(0)
+	require.NoError(t, err)
+	require.False(t, found)
+
+	// Mismatched (clientID, sequenceNum) is rejected.
+	_, _, err = db.ApplyBatchWithSession(nil, 1, 10, 0)
+	require.ErrorIs(t, err, storage.ErrInvalidClientSession)
+	_, _, err = db.ApplyBatchWithSession(nil, 1, 0, 1)
+	require.ErrorIs(t, err, storage.ErrInvalidClientSession)
+
+	// Client 100 seq 1: PUT k=v1 at index 1.
+	sess, status, err := db.ApplyBatchWithSession(
+		[]storage.Operation{storage.PutOp([]byte("k"), []byte("v1"))},
+		1, 100, 1,
+	)
+	require.NoError(t, err)
+	require.Equal(t, storage.SessionNew, status)
+	require.Equal(t, storage.ClientSession{LastSeq: 1, AppliedIndex: 1}, sess)
+
+	// Client 100 seq 2: DELETE k at index 2.
+	sess, status, err = db.ApplyBatchWithSession(
+		[]storage.Operation{storage.DeleteOp([]byte("k"))},
+		2, 100, 2,
+	)
+	require.NoError(t, err)
+	require.Equal(t, storage.SessionNew, status)
+	require.Equal(t, storage.ClientSession{LastSeq: 2, AppliedIndex: 2}, sess)
+
+	// Duplicate retry of seq 2 (if somehow committed at index 3 with PUT): must NOT mutate KV!
+	sess, status, err = db.ApplyBatchWithSession(
+		[]storage.Operation{storage.PutOp([]byte("k"), []byte("resurrected"))},
+		3, 100, 2,
+	)
+	require.NoError(t, err)
+	require.Equal(t, storage.SessionDuplicate, status)
+	require.Equal(t, storage.ClientSession{LastSeq: 2, AppliedIndex: 2}, sess)
+
+	_, err = db.Get([]byte("k"))
+	require.ErrorIs(t, err, storage.ErrNotFound)
+	idx, err := db.AppliedIndex()
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), idx)
+
+	// Stale seq 1 at index 4: must NOT mutate KV!
+	sess, status, err = db.ApplyBatchWithSession(
+		[]storage.Operation{storage.PutOp([]byte("k"), []byte("stale-v1"))},
+		4, 100, 1,
+	)
+	require.NoError(t, err)
+	require.Equal(t, storage.SessionStale, status)
+	require.Equal(t, storage.ClientSession{LastSeq: 2, AppliedIndex: 2}, sess)
+	_, err = db.Get([]byte("k"))
+	require.ErrorIs(t, err, storage.ErrNotFound)
+
+	// Reopen and verify client session survives restart.
+	require.NoError(t, db.Close())
+	reopened, err := storage.Open(storage.Config{Dir: dir, MustExist: true})
+	require.NoError(t, err)
+	defer func() { _ = reopened.Close() }()
+
+	gotSess, found, err := reopened.ClientSession(100)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, storage.ClientSession{LastSeq: 2, AppliedIndex: 2}, gotSess)
+
+	// Another client (200) is independent.
+	sess, status, err = reopened.ApplyBatchWithSession(
+		[]storage.Operation{storage.PutOp([]byte("k"), []byte("v2"))},
+		5, 200, 1,
+	)
+	require.NoError(t, err)
+	require.Equal(t, storage.SessionNew, status)
+	require.Equal(t, storage.ClientSession{LastSeq: 1, AppliedIndex: 5}, sess)
 }
